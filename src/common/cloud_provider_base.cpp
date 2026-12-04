@@ -4,6 +4,7 @@
 #include "json.h"
 #include "log.h"
 
+#include <algorithm>
 #include <charconv>
 #include <ctime>
 #include <thread>
@@ -51,6 +52,17 @@ bool CloudProviderBase::ParsePath(const std::string& path,
 
 // ── ThrottleApiCall ────────────────────────────────────────────────────────
 
+void CloudProviderBase::RecordRateLimitBackoff(uint64_t waitMs) {
+    using namespace std::chrono;
+    uint64_t now = (uint64_t)duration_cast<milliseconds>(
+        steady_clock::now().time_since_epoch()).count();
+    uint64_t until = now + waitMs;
+    uint64_t cur = m_rateLimitUntilTick.load(std::memory_order_acquire);
+    while (cur < until &&
+           !m_rateLimitUntilTick.compare_exchange_weak(cur, until,
+               std::memory_order_acq_rel, std::memory_order_acquire)) {}
+}
+
 void CloudProviderBase::ThrottleApiCall() {
     using namespace std::chrono;
     uint64_t desired, last;
@@ -58,8 +70,10 @@ void CloudProviderBase::ThrottleApiCall() {
         last = m_lastApiCallTick.load(std::memory_order_acquire);
         uint64_t now = (uint64_t)duration_cast<milliseconds>(
             steady_clock::now().time_since_epoch()).count();
-        // 60ms min spacing (~16 req/s); headroom over Google's ~10 req/s soft limit.
-        desired = (last != 0 && now < last + 60) ? last + 60 : now;
+        uint64_t rlUntil = m_rateLimitUntilTick.load(std::memory_order_acquire);
+        uint64_t earliest = (now < rlUntil) ? rlUntil : now;
+        // 100ms min spacing (~10 req/s) + shared cooldown when any thread hits 403/429.
+        desired = (last != 0 && earliest < last + 100) ? last + 100 : earliest;
     } while (!m_lastApiCallTick.compare_exchange_weak(last, desired,
                 std::memory_order_acq_rel, std::memory_order_acquire));
     uint64_t now = (uint64_t)duration_cast<milliseconds>(
@@ -237,14 +251,12 @@ HttpResp CloudProviderBase::ApiRequest(const char* method, const std::string& pa
     static thread_local std::mt19937 rng{std::random_device{}()};
 
     HttpResp lastResp;
+    int nextDelayMs = 0;
     for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
         if (attempt > 0) {
-            int baseMs = 1000 * (1 << (attempt - 1)); // 1s, 2s, 4s, 8s
-            int jitter = std::uniform_int_distribution<int>(0, baseMs / 2)(rng);
-            int delayMs = baseMs + jitter;
             LOG("%s Backoff %s %s: attempt %d, waiting %dms",
-                LogTag(), method, path.c_str(), attempt + 1, delayMs);
-            std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+                LogTag(), method, path.c_str(), attempt + 1, nextDelayMs);
+            std::this_thread::sleep_for(std::chrono::milliseconds(nextDelayMs));
         }
         auto token = GetAccessToken();
         if (token.empty()) {
@@ -264,8 +276,14 @@ HttpResp CloudProviderBase::ApiRequest(const char* method, const std::string& pa
         bool rateLimited = IsRateLimited(lastResp.status, lastResp.body);
         bool timedOut = (lastResp.status == 0);
         if (!rateLimited && !timedOut) return lastResp;
-        if (rateLimited)
+        int baseMs = 1000 * (1 << attempt); // 1s, 2s, 4s, 8s
+        int jitter = std::uniform_int_distribution<int>(0, baseMs / 2)(rng);
+        nextDelayMs = baseMs + jitter;
+        if (rateLimited) {
             g_rateLimitHits.fetch_add(1, std::memory_order_relaxed);
+            // Pause peer threads briefly so concurrent requests don't pile onto a 403/429 burst.
+            RecordRateLimitBackoff((uint64_t)(std::min)(nextDelayMs, 3000));
+        }
         LOG("%s %s (%s attempt %d, HTTP %d), retrying",
             LogTag(), rateLimited ? "Rate limited" : "Timeout",
             method, attempt + 1, lastResp.status);

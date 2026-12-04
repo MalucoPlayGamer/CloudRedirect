@@ -621,7 +621,8 @@ bool PublishCloudState(uint32_t accountId, uint32_t appId,
     }
 
     // Keep cn.cloudredirect in sync for lightweight CN probes.
-    if (state.cn > 0) {
+    // Skip on lockOnly publishes (session acquire/release) since CN didn't change.
+    if (!lockOnly && state.cn > 0) {
         std::string cnStr = std::to_string(state.cn);
         std::string cnPath = CloudMetadataPath(accountId, appId,
             CloudIntercept::kCNFilename);

@@ -117,58 +117,56 @@ static uint32_t CPROTOBUFMSG_OFF_BODY   = 0x30;  // protobuf body object*
 
 // g_pJobCur (qword_1397E02C0): current CJob coroutine. CJobID at CJob+32.
 // Only valid on BMainLoop/job thread (yield primitives assert g_pJobCur != NULL).
-static constexpr uintptr_t SC_RVA_JOBCUR_GLOBAL = 0x17E9CC0;
+static constexpr uintptr_t SC_RVA_JOBCUR_GLOBAL = 0x1872C30;
 static constexpr uint32_t  JOB_OFF_JOBID        = 32;
 
 // CJob::BYieldIfTimeSlice (sub_138CE8130): yields if cooperative slice held >10ms.
 //   bool fn(CJob* this, void* ctx, bool* outYielded); asserts this==g_pJobCur.
-static constexpr uintptr_t SC_RVA_YIELD_IF_TIMESLICE = 0xCEF280;
+static constexpr uintptr_t SC_RVA_YIELD_IF_TIMESLICE = 0xD383F0;
 
 // Schema-fetch injection: send EMsg 818 (schema_local_version=-1) on behalf of
 // an owning SteamID; server replies with 819 -> UserGameStatsSchema_<appid>.bin.
-// RVAs from CAPIJobRequestUserStats (sub_138A45010).
-static constexpr uintptr_t SC_RVA_PBMSG_CTOR      = 0xCFC7D0;   // CProtoBufMsgBase::ctor(this, emsg, 0)
-static constexpr uintptr_t SC_RVA_PBMSG_FINALIZE  = 0xCFF370;   // allocate typed body (sub_138CFF370)
-static constexpr uintptr_t SC_RVA_PBMSG_CLEANUP   = 0xCFCA80;   // destroy msg
-static constexpr uintptr_t SC_RVA_GETUSERSTATS_DESC = 0x16F8830; // CMsgClientGetUserStats body descriptor
+// RVAs from build 1794536281.
+static constexpr uintptr_t SC_RVA_PBMSG_CTOR      = 0xD43300;   // CProtoBufMsgBase::ctor(this, emsg, 0)
+static constexpr uintptr_t SC_RVA_PBMSG_FINALIZE  = 0xD48DC0;   // allocate typed body
+static constexpr uintptr_t SC_RVA_PBMSG_CLEANUP   = 0xD43700;   // destroy msg
+static constexpr uintptr_t SC_RVA_GETUSERSTATS_DESC = 0x1774980; // CMsgClientGetUserStats body descriptor
 // Typed vtable for CProtoBufMsg<CMsgClientGetUserStats>.
 // Must be at msg[0] after base ctor; base vftable -> serialization crash.
-static constexpr uintptr_t SC_RVA_GETUSERSTATS_VFTABLE = 0x1347988;
+static constexpr uintptr_t SC_RVA_GETUSERSTATS_VFTABLE = 0x13B4270;
 static constexpr uint32_t EMSG_CLIENT_GET_USER_STATS = 818;
 
-// steamclient64.dll RVAs for CCMInterface discovery
-// IDA image base: 0x138000000
-// qword_1397D3628 = global CSteamEngine* pointer
-static constexpr uintptr_t SC_RVA_GLOBAL_ENGINE     = 0x17D3628;
+// steamclient64.dll RVAs for CCMInterface discovery (build 1794536281)
+static constexpr uintptr_t SC_RVA_GLOBAL_ENGINE     = 0x18556E8;
 // CCMInterface vtable RVA (for validation)
-static constexpr uintptr_t SC_RVA_CCMINTERFACE_VT   = 0x1279888;
-// sub_138D022F0 = CNetPacket->CProtoBufNetPacket wrapper
-static constexpr uintptr_t SC_RVA_WRAP_PACKET       = 0xD022F0;
-// sub_138D0DBD0 = CJobMgr::BRouteMsgToJob
-static constexpr uintptr_t SC_RVA_BROUTEMSG         = 0xD0DBD0;
-// sub_1380EC300 = Release wrapped packet (CProtoBufNetPacket ref-count release)
-static constexpr uintptr_t SC_RVA_RELEASE_WRAPPED   = 0x0EC300;
+static constexpr uintptr_t SC_RVA_CCMINTERFACE_VT   = 0x12E34A8;
+// CNetPacket->CProtoBufNetPacket wrapper
+static constexpr uintptr_t SC_RVA_WRAP_PACKET       = 0xD4BEC0;
+// CJobMgr::BRouteMsgToJob
+static constexpr uintptr_t SC_RVA_BROUTEMSG         = 0xD53A40;
+// Release wrapped packet (CProtoBufNetPacket ref-count release)
+static constexpr uintptr_t SC_RVA_RELEASE_WRAPPED   = 0x0ED780;
 
 // CClientUnifiedServiceTransport vtable (RTTI resolves at runtime; RVA is fallback)
-static constexpr uintptr_t SC_RVA_SERVICE_TRANSPORT_VT = 0x1256DF0;
+static constexpr uintptr_t SC_RVA_SERVICE_TRANSPORT_VT = 0x12C0980;
 // protobuf ParseFromArray, 3-arg (msgObj, data, int size)
-static constexpr uintptr_t SC_RVA_PARSE_FROM_ARRAY  = 0xBD03F0;
-// sub_138BD0800 = protobuf SerializeToArray (writes body to raw bytes)
-static constexpr uintptr_t SC_RVA_SERIALIZE_TO_ARRAY = 0xBD0800;
+static constexpr uintptr_t SC_RVA_PARSE_FROM_ARRAY  = 0xC15B10;
+// protobuf SerializeToArray (writes body to raw bytes)
+static constexpr uintptr_t SC_RVA_SERIALIZE_TO_ARRAY = 0xC15F20;
 // CUser playtime state helpers
-static constexpr uintptr_t SC_RVA_GET_APP_MINUTES_PLAYED_DATA = 0x9C37A0;
-static constexpr uintptr_t SC_RVA_FLUSH_APP_MINUTES_PLAYED = 0x9D3C40;
-static constexpr uintptr_t SC_RVA_SET_APP_LAST_PLAYED_TIME = 0x9D6A70;
+static constexpr uintptr_t SC_RVA_GET_APP_MINUTES_PLAYED_DATA = 0xA07550;
+static constexpr uintptr_t SC_RVA_FLUSH_APP_MINUTES_PLAYED = 0xA17E10;
+static constexpr uintptr_t SC_RVA_SET_APP_LAST_PLAYED_TIME = 0xA1AC90;
 // Live playtime update: synthesized GetLastPlayedTimes response.
-// Build 1784669098 RVAs:
-static constexpr uintptr_t SC_RVA_PLAYTIME_WRITER    = 0x9CFDA0;
-static constexpr uintptr_t SC_RVA_MSG_CTOR           = 0xCFC7D0;
-static constexpr uintptr_t SC_RVA_MSG_INIT           = 0xCFF370;  // unused; same as PBMSG_FINALIZE
-static constexpr uintptr_t SC_RVA_MSG_DTOR           = 0xCFCA80;
-static constexpr uintptr_t SC_RVA_RESP_DESCRIPTOR    = 0x16D5590;
-static constexpr uintptr_t SC_RVA_RESP_WRAPPER_VT    = 0x1334340;
-// off_1396E8248: pointer to "Software\\Valve\\Steam\\LastPlayedTimesSyncTime"
-static constexpr uintptr_t SC_RVA_REGKEY_SYNCTIME    = 0x16E8248;
+// Build 1794536281 RVAs:
+static constexpr uintptr_t SC_RVA_PLAYTIME_WRITER    = 0xA13E40;
+static constexpr uintptr_t SC_RVA_MSG_CTOR           = 0xD43300;
+static constexpr uintptr_t SC_RVA_MSG_INIT           = 0xD48DC0;  // unused; same as PBMSG_FINALIZE
+static constexpr uintptr_t SC_RVA_MSG_DTOR           = 0xD43700;
+static constexpr uintptr_t SC_RVA_RESP_DESCRIPTOR    = 0x1750468;
+static constexpr uintptr_t SC_RVA_RESP_WRAPPER_VT    = 0x139F8B8;
+// pointer to "Software\\Valve\\Steam\\LastPlayedTimesSyncTime"
+static constexpr uintptr_t SC_RVA_REGKEY_SYNCTIME    = 0x1763DA8;
 // CUser member offsets used by the writer path
 static constexpr uint32_t USER_OFF_REGISTRY          = 3272;   // CUser+0xCC8: registry obj (旧版 sync-time write)
 static constexpr uint32_t USER_OFF_REGISTRY_V2       = 3216;   // CUser+0xC90: 1791+ 布局（客户端 handler 实锤）
@@ -5157,7 +5155,7 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
     {
         std::thread poller([] {
             for (;;) {
-                for (int i = 0; i < 60 && !g_shuttingDown.load(); ++i)
+                for (int i = 0; i < 300 && !g_shuttingDown.load(); ++i)
                     std::this_thread::sleep_for(std::chrono::seconds(1));
                 if (g_shuttingDown.load()) return;
                 // Pure playtime feature: skip the cloud pull + live push when off.

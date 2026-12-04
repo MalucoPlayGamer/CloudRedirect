@@ -142,6 +142,7 @@ protected:
     int64_t m_lastRefreshFailTime = 0;
     static constexpr int64_t REFRESH_BACKOFF_SECS = 30;
     std::atomic<uint64_t> m_lastApiCallTick{0};
+    std::atomic<uint64_t> m_rateLimitUntilTick{0};
     bool m_initialized = false;
     AuthFailureCallback m_authFailureCb;
 
@@ -151,6 +152,7 @@ protected:
     // Shared methods
 
     void ThrottleApiCall();
+    void RecordRateLimitBackoff(uint64_t waitMs);
     bool LoadTokens();
     bool SaveTokens();
     bool TokenValid() const;

@@ -11,6 +11,7 @@
 #include <atomic>
 #include <mutex>
 #include <vector>
+#include <sstream>
 
 #ifdef _WIN32
 #include <bcrypt.h>
@@ -22,14 +23,42 @@ using HttpUtil::Iso8601ToUnix;
 using HttpUtil::UnixToIso8601;
 using HttpUtil::HttpResp;
 
-// clasp (Google's Apps Script CLI) OAuth credentials
+// clasp (Google's Apps Script CLI) OAuth credentials (default fallback)
 static constexpr const char* CLIENT_ID =
     "1072944905499-vm2v2i5dvn0a0d2o4ca36i1vge8cvbn0.apps.googleusercontent.com";
 static constexpr const char* CLIENT_SECRET = "v6V3fKV_zWU7iw1DrpO1rknX";
 
+bool GoogleDriveProvider::Init(const std::string& configPath) {
+    // Load optional custom OAuth credentials from config.json alongside the token file.
+    m_clientId.clear();
+    m_clientSecret.clear();
+    size_t slash = configPath.find_last_of("/\\");
+    if (slash != std::string::npos) {
+        std::string cfgFile = configPath.substr(0, slash + 1) + "config.json";
+        std::ifstream f(cfgFile);
+        if (f) {
+            std::stringstream ss;
+            ss << f.rdbuf();
+            auto j = Json::Parse(ss.str());
+            if (j.type == Json::Type::Object) {
+                std::string cid = j["gdrive_client_id"].str();
+                std::string csec = j["gdrive_client_secret"].str();
+                if (!cid.empty() && !csec.empty()) {
+                    m_clientId = std::move(cid);
+                    m_clientSecret = std::move(csec);
+                    LOG("[GDrive] Using custom OAuth client_id from config.json");
+                }
+            }
+        }
+    }
+    return CloudProviderBase::Init(configPath);
+}
+
 std::string GoogleDriveProvider::BuildRefreshBody(const std::string& refreshToken) const {
-    return "client_id=" + UrlEncode(CLIENT_ID) +
-        "&client_secret=" + UrlEncode(CLIENT_SECRET) +
+    const std::string& cid = m_clientId.empty() ? std::string(CLIENT_ID) : m_clientId;
+    const std::string& csec = m_clientSecret.empty() ? std::string(CLIENT_SECRET) : m_clientSecret;
+    return "client_id=" + UrlEncode(cid) +
+        "&client_secret=" + UrlEncode(csec) +
         "&refresh_token=" + UrlEncode(refreshToken) +
         "&grant_type=refresh_token";
 }
@@ -315,13 +344,15 @@ std::string GoogleDriveProvider::GetRootFolder() {
         if (it != m_folders.end()) return it->second;
     }
     std::string id;
-    if (LookupRootFolder(&id) == LookupStatus::Exists) {
+    auto status = LookupRootFolder(&id);
+    if (status == LookupStatus::Exists) {
         if (!id.empty()) {
             std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
             m_folders["root"] = id;
         }
         return id;
     }
+    if (status != LookupStatus::Missing) return {};
     // Serialize folder creation to prevent duplicate folders from concurrent workers
     std::lock_guard<std::recursive_mutex> createLock(m_folderCreateMtx);
     {
@@ -345,13 +376,15 @@ std::string GoogleDriveProvider::GetAccountFolder(uint32_t accountId) {
         if (it != m_folders.end()) return it->second;
     }
     std::string id;
-    if (LookupAccountFolder(accountId, &id) == LookupStatus::Exists) {
+    auto status = LookupAccountFolder(accountId, &id);
+    if (status == LookupStatus::Exists) {
         if (!id.empty()) {
             std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
             m_folders[key] = id;
         }
         return id;
     }
+    if (status != LookupStatus::Missing) return {};
     // Serialize folder creation to prevent duplicate folders from concurrent workers
     std::lock_guard<std::recursive_mutex> createLock(m_folderCreateMtx);
     {
@@ -379,13 +412,15 @@ std::string GoogleDriveProvider::GetAppFolder(uint32_t accountId, uint32_t appId
         if (it != m_folders.end()) return it->second;
     }
     std::string id;
-    if (LookupAppFolder(accountId, appId, &id) == LookupStatus::Exists) {
+    auto status = LookupAppFolder(accountId, appId, &id);
+    if (status == LookupStatus::Exists) {
         if (!id.empty()) {
             std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
             m_folders[key] = id;
         }
         return id;
     }
+    if (status != LookupStatus::Missing) return {};
     // Serialize folder creation to prevent duplicate folders from concurrent workers
     std::lock_guard<std::recursive_mutex> createLock(m_folderCreateMtx);
     {
@@ -435,8 +470,10 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::ResolveSubfolders(
                 }
             }
 
-            std::string id = FindDriveFolder(seg, current);
-            if (id.empty()) {
+            std::string id;
+            auto lookup = FindDriveFolderStatus(seg, current, &id);
+            if (lookup == LookupStatus::Error) return LookupStatus::Error;
+            if (lookup == LookupStatus::Missing || id.empty()) {
                 if (!create) return LookupStatus::Missing;
                 if (!createLock.owns_lock()) createLock.lock();
                 // Re-check cache after acquiring the creation lock.
@@ -564,8 +601,9 @@ bool GoogleDriveProvider::ListRecursive(const std::string& folderId, const std::
 }
 
 std::optional<std::vector<uint8_t>>
-GoogleDriveProvider::DownloadFileById(const std::string& fileId) {
+GoogleDriveProvider::DownloadFileById(const std::string& fileId, int* outStatus) {
     auto r = ApiGet("/drive/v3/files/" + fileId + "?alt=media");
+    if (outStatus) *outStatus = r.status;
     if (r.status != 200) {
         LOG("[GDrive] DownloadFileById: HTTP %d", r.status);
         return std::nullopt;
@@ -797,13 +835,11 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::UploadOrUpdate(
 
     HttpResp r;
     static thread_local std::mt19937 rng{std::random_device{}()};
+    int nextDelayMs = 0;
     for (int attempt = 0; attempt < 5; ++attempt) {
         if (attempt > 0) {
-            int baseMs = 1000 * (1 << (attempt - 1)); // 1s, 2s, 4s, 8s
-            int jitter = std::uniform_int_distribution<int>(0, baseMs / 2)(rng);
-            int delayMs = baseMs + jitter;
-            LOG("[GDrive] Upload backoff attempt %d, waiting %dms", attempt + 1, delayMs);
-            std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+            LOG("[GDrive] Upload backoff attempt %d, waiting %dms", attempt + 1, nextDelayMs);
+            std::this_thread::sleep_for(std::chrono::milliseconds(nextDelayMs));
             token = GetAccessToken();
             if (token.empty()) return UploadStatus::Error;
             uploadHdrs[0] = "Authorization: Bearer " + token;
@@ -813,8 +849,13 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::UploadOrUpdate(
         bool rateLimited = IsRateLimited(r.status, r.body);
         bool timedOut = (r.status == 0);
         if (!rateLimited && !timedOut) break;
-        if (rateLimited)
+        int baseMs = 1000 * (1 << attempt); // 1s, 2s, 4s, 8s
+        int jitter = std::uniform_int_distribution<int>(0, baseMs / 2)(rng);
+        nextDelayMs = baseMs + jitter;
+        if (rateLimited) {
             g_rateLimitHits.fetch_add(1, std::memory_order_relaxed);
+            RecordRateLimitBackoff((uint64_t)(std::min)(nextDelayMs, 3000));
+        }
         LOG("[GDrive] Upload %s (attempt %d, HTTP %d)",
             rateLimited ? "rate limited" : "timeout", attempt + 1, r.status);
     }
@@ -1078,33 +1119,31 @@ bool GoogleDriveProvider::Upload(const std::string& path,
 
     auto existingId = GetCachedFileId(leafName, parentId);
     UploadStatus uploadStatus = UploadStatus::Error;
-    if (!existingId.empty()) {
-        std::string verifiedId;
-        auto verifyStatus = FindFileInFolderStatus(leafName, parentId, &verifiedId);
-        if (verifyStatus == LookupStatus::Error) return false;
-        if (verifyStatus == LookupStatus::Missing) {
-            InvalidateFileChild(parentId, leafName);
-            existingId.clear();
-        } else if (verifiedId != existingId) {
-            existingId = verifiedId;
-        }
-    }
 
     if (!existingId.empty()) {
+        // Optimistically PATCH the cached file ID without a pre-flight search query.
+        // If the file was deleted remotely, Drive returns 404 (MissingTarget) and we fall back.
         uploadStatus = UploadOrUpdate(leafName, parentId, data, len, 0, existingId);
         if (uploadStatus == UploadStatus::MissingTarget) {
             if (ResolvePath(accountId, appId, relFilename, parentId, leafName, /*create=*/true)
                 != LookupStatus::Exists) {
                 return false;
             }
-            existingId = FindFileInFolder(leafName, parentId);
-            uploadStatus = UploadOrUpdate(leafName, parentId, data, len, 0, existingId);
+            std::string foundId;
+            auto findStatus = FindFileInFolderStatus(leafName, parentId, &foundId);
+            if (findStatus == LookupStatus::Error) return false;
+            uploadStatus = UploadOrUpdate(leafName, parentId, data, len, 0, foundId);
         }
     } else {
-        existingId = FindFileInFolder(leafName, parentId);
-        uploadStatus = UploadOrUpdate(leafName, parentId, data, len, 0, existingId);
+        std::string foundId;
+        auto findStatus = FindFileInFolderStatus(leafName, parentId, &foundId);
+        if (findStatus == LookupStatus::Error) {
+            LOG("[GDriveProvider] Upload FAILED %s (lookup error)", path.c_str());
+            return false;
+        }
+        uploadStatus = UploadOrUpdate(leafName, parentId, data, len, 0, foundId);
         // Dedup check: delete stale copies if cross-PC race created duplicates.
-        if (uploadStatus == UploadStatus::Success && existingId.empty()) {
+        if (uploadStatus == UploadStatus::Success && foundId.empty()) {
             std::string verifiedId;
             FindFileInFolderStatus(leafName, parentId, &verifiedId);
         }
@@ -1239,9 +1278,32 @@ bool GoogleDriveProvider::Download(const std::string& path,
     if (status != LookupStatus::Exists)
         return false;
 
-    auto fileId = FindFileInFolder(leafName, parentId);
-    if (fileId.empty()) {
+    // Fast path: try cached file ID directly to avoid a files.list search query.
+    auto cachedId = GetCachedFileId(leafName, parentId);
+    if (!cachedId.empty()) {
+        int httpStatus = 0;
+        auto data = DownloadFileById(cachedId, &httpStatus);
+        if (data.has_value()) {
+            outData = std::move(data.value());
+            LOG("[GDriveProvider] Downloaded %s (%zu bytes)", path.c_str(), outData.size());
+            return true;
+        }
+        if (httpStatus != 404) {
+            LOG("[GDriveProvider] Download FAILED %s (HTTP %d)", path.c_str(), httpStatus);
+            return false;
+        }
+        // Cached ID no longer exists on Drive; invalidate and fall back to search.
+        InvalidateFileChild(parentId, leafName);
+    }
+
+    std::string fileId;
+    auto fileStatus = FindFileInFolderStatus(leafName, parentId, &fileId);
+    if (fileStatus == LookupStatus::Missing) {
         LOG("[GDriveProvider] Download: '%s' not found on Drive", path.c_str());
+        return false;
+    }
+    if (fileStatus != LookupStatus::Exists || fileId.empty()) {
+        LOG("[GDriveProvider] Download FAILED %s (lookup error)", path.c_str());
         return false;
     }
 
@@ -1476,22 +1538,15 @@ bool GoogleDriveProvider::ListChecked(const std::string& prefix, std::vector<Fil
         m_folders["app_" + std::to_string(accountId) + "_" + std::to_string(appId)] = appFolder;
     }
 
-    // Resolve any sub-prefix (e.g. "blobs/") to its subfolder.
+    // Resolve any sub-prefix (e.g. "blobs/") to its subfolder using the folder cache.
     std::string listRoot = appFolder;
     std::string pathPrefix;
     if (!relPrefix.empty()) {
         std::string dir = relPrefix;
         if (!dir.empty() && dir.back() == '/') dir.pop_back();
-        std::stringstream ss(dir);
-        std::string part;
-        while (std::getline(ss, part, '/')) {
-            if (part.empty()) continue;
-            std::string nextId;
-            auto status = FindDriveFolderStatus(part, listRoot, &nextId);
-            if (status == LookupStatus::Error) return false;
-            if (status == LookupStatus::Missing) return returnComplete();
-            listRoot = std::move(nextId);
-        }
+        auto subStatus = ResolveSubfolders(appFolder, dir, &listRoot, /*create=*/false);
+        if (subStatus == LookupStatus::Error) return false;
+        if (subStatus == LookupStatus::Missing) return returnComplete();
         pathPrefix = relPrefix;
         if (!pathPrefix.empty() && pathPrefix.back() != '/') pathPrefix += '/';
     }

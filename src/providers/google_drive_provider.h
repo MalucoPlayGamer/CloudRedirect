@@ -14,6 +14,7 @@ class GoogleDriveProvider : public CloudProviderBase {
 public:
     const char* Name() const override { return "Google Drive"; }
 
+    bool Init(const std::string& configPath) override;
     bool Upload(const std::string& path, const uint8_t* data, size_t len) override;
     bool UploadBatch(const std::vector<UploadItem>& items) override;
     bool Download(const std::string& path, std::vector<uint8_t>& outData) override;
@@ -40,6 +41,10 @@ protected:
     bool IsRateLimited(int status, const std::string& body) const override;
 
 private:
+    // Optional custom OAuth credentials loaded from config.json (falls back to built-in defaults)
+    std::string m_clientId;
+    std::string m_clientSecret;
+
     // Google Drive folder/file ID cache
     std::unordered_map<std::string, std::string> m_folders;
     std::unordered_map<std::string, std::chrono::steady_clock::time_point> m_missingFolders; // negative cache with TTL
@@ -101,7 +106,8 @@ private:
     bool ListRecursive(const std::string& folderId, const std::string& prefix,
                        std::vector<RemoteFile>& out,
                        bool* outComplete = nullptr, int depth = 0);
-    std::optional<std::vector<uint8_t>> DownloadFileById(const std::string& fileId);
+    std::optional<std::vector<uint8_t>> DownloadFileById(const std::string& fileId,
+                                                         int* outStatus = nullptr);
     LookupStatus FindFileInFolderStatus(const std::string& name, const std::string& folderId,
                                         std::string* outId = nullptr);
     DuplicateFileIdsResult FindDuplicateFileIdsInFolder(const std::string& name,
