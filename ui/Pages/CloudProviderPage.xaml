@@ -273,6 +273,63 @@
                 </ScrollViewer>
             </Border>
 
+            <!-- Google Drive Custom OAuth Client ID (visible only when Google Drive is selected) -->
+            <Border x:Name="GDriveCustomOAuthSection"
+                    Background="{DynamicResource ControlFillColorDefaultBrush}"
+                    BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}"
+                    BorderThickness="1"
+                    CornerRadius="6"
+                    Padding="16"
+                    Margin="0,0,0,24"
+                    Visibility="Collapsed">
+                <StackPanel>
+                    <TextBlock Text="Client ID próprio do Google Drive (evita erro 403)"
+                               FontWeight="SemiBold"
+                               Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                               Margin="0,0,0,4" />
+                    <TextBlock x:Name="GDriveOAuthStatusText"
+                               Text="Usando Client ID padrão compartilhado (pode sofrer erro 403 de cota)."
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                               TextWrapping="Wrap"
+                               Margin="0,0,0,12" />
+
+                    <TextBlock Text="Passo a passo rápido (1 vez só):"
+                               FontSize="12"
+                               FontWeight="SemiBold"
+                               Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                               Margin="0,0,0,6" />
+
+                    <WrapPanel Orientation="Horizontal" Margin="0,0,0,12">
+                        <ui:Button Content="1. Ativar Drive API"
+                                   Icon="{ui:SymbolIcon Open24}"
+                                   Margin="0,0,8,8"
+                                   Click="GDriveStep1_Click" />
+                        <ui:Button Content="2. Adicionar seu e-mail (Teste)"
+                                   Icon="{ui:SymbolIcon PersonKey20}"
+                                   Margin="0,0,8,8"
+                                   Click="GDriveStep2_Click" />
+                        <ui:Button Content="3. Criar App Desktop e baixar JSON"
+                                   Icon="{ui:SymbolIcon Document24}"
+                                   Margin="0,0,0,8"
+                                   Click="GDriveStep3_Click" />
+                    </WrapPanel>
+
+                    <StackPanel Orientation="Horizontal">
+                        <ui:Button x:Name="GDriveImportJsonButton"
+                                   Content="Importar JSON do Google Cloud e conectar"
+                                   Appearance="Primary"
+                                   Icon="{ui:SymbolIcon FolderOpen24}"
+                                   Margin="0,0,8,0"
+                                   Click="GDriveImportJson_Click" />
+                        <ui:Button x:Name="GDriveResetOAuthButton"
+                                   Content="Restaurar padrão"
+                                   Icon="{ui:SymbolIcon ArrowUndo24}"
+                                   Visibility="Collapsed"
+                                   Click="GDriveResetOAuth_Click" />
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+
             <StackPanel x:Name="UploadInFlightSection" Margin="0,0,0,24" Visibility="Collapsed">
                 <TextBlock Text="{res:Loc CloudProvider_UploadInFlight}"
                            FontWeight="SemiBold"

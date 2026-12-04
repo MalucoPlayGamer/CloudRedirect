@@ -189,6 +189,13 @@ public sealed class OAuthService : IDisposable
         string codeChallenge = ComputeCodeChallenge(_codeVerifier);
 
         // Build the authorization URL
+        if (provider == "gdrive")
+        {
+            var (_, _, isCustom) = GetGDriveCredentials();
+            log(isCustom
+                ? "Using custom Google Drive OAuth Client ID from config.json."
+                : "Using default Google Drive OAuth Client ID (no gdrive_client_id/gdrive_client_secret in config.json).");
+        }
         string authUrl = provider switch
         {
             "gdrive" => BuildGDriveAuthUrl(redirectUriFinal, _oauthState, codeChallenge),
@@ -325,13 +332,48 @@ public sealed class OAuthService : IDisposable
 
     // --- private helpers ---
 
+    private static (string ClientId, string ClientSecret, bool IsCustom) GetGDriveCredentials()
+    {
+        try
+        {
+            var cfgPath = Path.Combine(SteamDetector.GetConfigDir(), "config.json");
+            if (File.Exists(cfgPath))
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(cfgPath), new JsonDocumentOptions
+                {
+                    AllowTrailingCommas = true,
+                    CommentHandling = JsonCommentHandling.Skip
+                });
+                var root = doc.RootElement;
+                if (root.ValueKind == JsonValueKind.Object &&
+                    root.TryGetProperty("gdrive_client_id", out var cidProp) &&
+                    root.TryGetProperty("gdrive_client_secret", out var csecProp))
+                {
+                    var cid = cidProp.GetString()?.Trim();
+                    var csec = csecProp.GetString()?.Trim();
+                    if (!string.IsNullOrEmpty(cid) && !string.IsNullOrEmpty(csec))
+                        return (cid, csec, true);
+                }
+            }
+        }
+        catch
+        {
+            // Fall back to default credentials if config.json is unreadable.
+        }
+        return (GDriveClientId, GDriveClientSecret, false);
+    }
+
     private static string BuildGDriveAuthUrl(string redirectUri, string state, string codeChallenge)
     {
+        var (clientId, _, isCustom) = GetGDriveCredentials();
+        // Custom OAuth apps need full drive scope so they can access existing
+        // CloudRedirect folders/saves originally created under the default clasp client.
+        var scope = isCustom ? "https://www.googleapis.com/auth/drive" : GDriveScope;
         return $"{GDriveAuthUrl}" +
-               $"?client_id={Uri.EscapeDataString(GDriveClientId)}" +
+               $"?client_id={Uri.EscapeDataString(clientId)}" +
                $"&redirect_uri={Uri.EscapeDataString(redirectUri)}" +
                $"&response_type=code" +
-               $"&scope={Uri.EscapeDataString(GDriveScope)}" +
+               $"&scope={Uri.EscapeDataString(scope)}" +
                $"&access_type=offline" +
                $"&prompt=consent" +
                $"&state={Uri.EscapeDataString(state)}" +
@@ -418,11 +460,12 @@ public sealed class OAuthService : IDisposable
     private async Task<TokenResult?> ExchangeGDriveCodeAsync(
         string code, string redirectUri, string codeVerifier, CancellationToken cancel)
     {
+        var (clientId, clientSecret, _) = GetGDriveCredentials();
         var body = new FormUrlEncodedContent(new Dictionary<string, string>
         {
             ["code"] = code,
-            ["client_id"] = GDriveClientId,
-            ["client_secret"] = GDriveClientSecret,
+            ["client_id"] = clientId,
+            ["client_secret"] = clientSecret,
             ["redirect_uri"] = redirectUri,
             ["grant_type"] = "authorization_code",
             ["code_verifier"] = codeVerifier

@@ -33,7 +33,11 @@ public static class ConfigHelper
                 try
                 {
                     var oldJson = File.ReadAllText(configPath);
-                    using var oldDoc = JsonDocument.Parse(oldJson);
+                    using var oldDoc = JsonDocument.Parse(oldJson, new JsonDocumentOptions
+                    {
+                        AllowTrailingCommas = true,
+                        CommentHandling = JsonCommentHandling.Skip
+                    });
                     existing = oldDoc.RootElement.Clone();
                 }
                 catch { }

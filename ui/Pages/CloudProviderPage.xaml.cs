@@ -216,8 +216,12 @@ public partial class CloudProviderPage : Page
 
         // R2 uses static credentials (no OAuth sign-in flow).
         SignInButton.Visibility = needsOAuth ? Visibility.Visible : Visibility.Collapsed;
-        // Upload in-flight cap is a Google Drive-only throttle.
-        UploadInFlightSection.Visibility = tag == "gdrive" ? Visibility.Visible : Visibility.Collapsed;
+        // Upload in-flight cap and custom OAuth card are Google Drive-only.
+        bool isGDrive = tag == "gdrive";
+        UploadInFlightSection.Visibility = isGDrive ? Visibility.Visible : Visibility.Collapsed;
+        GDriveCustomOAuthSection.Visibility = isGDrive ? Visibility.Visible : Visibility.Collapsed;
+        if (isGDrive)
+            RefreshGDriveCustomOAuthStatus();
         // R2 credential entry panel.
         R2CredentialsPanel.Visibility = isR2 ? Visibility.Visible : Visibility.Collapsed;
         // S3-compatible credential entry panel.
@@ -872,6 +876,223 @@ public partial class CloudProviderPage : Page
         Services.ConfigHelper.SaveConfig(Services.SteamDetector.GetConfigFilePath(),
             new[] { "upload_inflight_mb" },
             writer => writer.WriteNumber("upload_inflight_mb", mb));
+    }
+
+    // ── Google Drive Custom OAuth Client ID ───────────────────────────
+
+    private static void OpenBrowserUrl(string url)
+    {
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url)
+            {
+                UseShellExecute = true
+            })?.Dispose();
+        }
+        catch { }
+    }
+
+    private void GDriveStep1_Click(object sender, RoutedEventArgs e) =>
+        OpenBrowserUrl("https://console.cloud.google.com/flows/enableapi?apiid=drive.googleapis.com");
+
+    private void GDriveStep2_Click(object sender, RoutedEventArgs e) =>
+        OpenBrowserUrl("https://console.cloud.google.com/auth/audience");
+
+    private void GDriveStep3_Click(object sender, RoutedEventArgs e) =>
+        OpenBrowserUrl("https://console.cloud.google.com/auth/clients/create");
+
+    private void RefreshGDriveCustomOAuthStatus()
+    {
+        string? customId = null;
+        try
+        {
+            var cfgPath = Services.SteamDetector.GetConfigFilePath();
+            if (File.Exists(cfgPath))
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(cfgPath), new JsonDocumentOptions
+                {
+                    AllowTrailingCommas = true,
+                    CommentHandling = JsonCommentHandling.Skip
+                });
+                var root = doc.RootElement;
+                if (root.ValueKind == JsonValueKind.Object &&
+                    root.TryGetProperty("gdrive_client_id", out var cidProp) &&
+                    root.TryGetProperty("gdrive_client_secret", out var csecProp))
+                {
+                    var cid = cidProp.GetString()?.Trim();
+                    var csec = csecProp.GetString()?.Trim();
+                    if (!string.IsNullOrEmpty(cid) && !string.IsNullOrEmpty(csec))
+                        customId = cid;
+                }
+            }
+        }
+        catch { }
+
+        if (!string.IsNullOrEmpty(customId))
+        {
+            var preview = customId.Length > 28
+                ? customId[..16] + "..." + customId[^12..]
+                : customId;
+            GDriveOAuthStatusText.Text = $"Ativo: usando Client ID próprio ({preview}).";
+            GDriveOAuthStatusText.Foreground = new System.Windows.Media.SolidColorBrush(
+                System.Windows.Media.Color.FromRgb(0x6C, 0xCB, 0x5F));
+            GDriveResetOAuthButton.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            GDriveOAuthStatusText.Text = "Usando Client ID padrão compartilhado (pode sofrer erro 403 de cota).";
+            GDriveOAuthStatusText.Foreground = (System.Windows.Media.Brush)FindResource("TextFillColorSecondaryBrush");
+            GDriveResetOAuthButton.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private static bool TryExtractGoogleOAuthCredentials(string jsonText, out string clientId, out string clientSecret)
+    {
+        clientId = "";
+        clientSecret = "";
+        try
+        {
+            using var doc = JsonDocument.Parse(jsonText, new JsonDocumentOptions
+            {
+                AllowTrailingCommas = true,
+                CommentHandling = JsonCommentHandling.Skip
+            });
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return false;
+
+            // Standard Google Cloud Console download format: { "installed": { "client_id": ..., "client_secret": ... } }
+            JsonElement container = root;
+            if (root.TryGetProperty("installed", out var installed) && installed.ValueKind == JsonValueKind.Object)
+                container = installed;
+            else if (root.TryGetProperty("web", out var web) && web.ValueKind == JsonValueKind.Object)
+                container = web;
+
+            string? cid = null;
+            string? csec = null;
+            if (container.TryGetProperty("client_id", out var p1)) cid = p1.GetString()?.Trim();
+            else if (container.TryGetProperty("gdrive_client_id", out var p2)) cid = p2.GetString()?.Trim();
+
+            if (container.TryGetProperty("client_secret", out var s1)) csec = s1.GetString()?.Trim();
+            else if (container.TryGetProperty("gdrive_client_secret", out var s2)) csec = s2.GetString()?.Trim();
+
+            if (!string.IsNullOrEmpty(cid) && !string.IsNullOrEmpty(csec))
+            {
+                clientId = cid;
+                clientSecret = csec;
+                return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private async void GDriveImportJson_Click(object sender, RoutedEventArgs e)
+    {
+        var downloadsDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+
+        var dialog = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = "Selecionar arquivo JSON do Google Cloud (client_secret_*.json)",
+            Filter = "Google OAuth JSON (client_secret*.json;*.json)|client_secret*.json;*.json|Todos os arquivos (*.*)|*.*",
+            CheckFileExists = true
+        };
+
+        if (Directory.Exists(downloadsDir))
+        {
+            dialog.InitialDirectory = downloadsDir;
+            try
+            {
+                var latest = new DirectoryInfo(downloadsDir)
+                    .GetFiles("client_secret*.json")
+                    .OrderByDescending(f => f.LastWriteTimeUtc)
+                    .FirstOrDefault();
+                if (latest != null)
+                    dialog.FileName = latest.Name;
+            }
+            catch { }
+        }
+
+        if (dialog.ShowDialog() != true)
+            return;
+
+        string jsonText;
+        try
+        {
+            jsonText = File.ReadAllText(dialog.FileName);
+        }
+        catch (Exception ex)
+        {
+            await Services.Dialog.ShowWarningAsync("Erro ao ler arquivo", ex.Message);
+            return;
+        }
+
+        if (!TryExtractGoogleOAuthCredentials(jsonText, out var clientId, out var clientSecret))
+        {
+            await Services.Dialog.ShowWarningAsync(
+                "JSON inválido",
+                "Não foi possível encontrar client_id e client_secret neste arquivo.\n" +
+                "Baixe o JSON diretamente na tela de credenciais (App para computador) do Google Cloud Console.");
+            return;
+        }
+
+        try
+        {
+            var cfgPath = Services.SteamDetector.GetConfigFilePath();
+            Services.ConfigHelper.SaveConfig(cfgPath,
+                new[] { "gdrive_client_id", "gdrive_client_secret" },
+                writer =>
+                {
+                    writer.WriteString("gdrive_client_id", clientId);
+                    writer.WriteString("gdrive_client_secret", clientSecret);
+                });
+
+            // Remove old token file so sign-in mints a fresh token bound to the new Client ID.
+            var tokenPath = TokenPathBox.Text?.Trim();
+            if (!string.IsNullOrEmpty(tokenPath) && File.Exists(tokenPath))
+            {
+                try { File.Delete(tokenPath); } catch { }
+            }
+
+            RefreshGDriveCustomOAuthStatus();
+            UpdateAuthStatus();
+            LogBorder.Visibility = Visibility.Visible;
+            AppendLog($"Client ID próprio importado de {Path.GetFileName(dialog.FileName)} e salvo em config.json.");
+
+            // Automatically start OAuth sign-in with the new credentials.
+            if (!_isAuthenticating)
+                SignIn_Click(sender, e);
+        }
+        catch (Exception ex)
+        {
+            await Services.Dialog.ShowWarningAsync("Erro ao salvar config.json", ex.Message);
+        }
+    }
+
+    private async void GDriveResetOAuth_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var cfgPath = Services.SteamDetector.GetConfigFilePath();
+            Services.ConfigHelper.SaveConfig(cfgPath,
+                new[] { "gdrive_client_id", "gdrive_client_secret" },
+                _ => { });
+
+            var tokenPath = TokenPathBox.Text?.Trim();
+            if (!string.IsNullOrEmpty(tokenPath) && File.Exists(tokenPath))
+            {
+                try { File.Delete(tokenPath); } catch { }
+            }
+
+            RefreshGDriveCustomOAuthStatus();
+            UpdateAuthStatus();
+            LogBorder.Visibility = Visibility.Visible;
+            AppendLog("Credenciais próprias removidas. Restaurado para o Client ID padrão.");
+        }
+        catch (Exception ex)
+        {
+            await Services.Dialog.ShowWarningAsync("Erro ao restaurar padrão", ex.Message);
+        }
     }
 
     private void AppendLog(string message)
