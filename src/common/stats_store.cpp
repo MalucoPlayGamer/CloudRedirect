@@ -56,6 +56,14 @@ static bool g_accountBlobDirty = false;
 // Apps whose native import was attempted. g_mutex.
 static std::unordered_map<uint32_t, bool> g_importAttempted;
 
+// Set once CloudRedirect shuts down. Seeding and legacy migration stop between
+// per-app cloud requests instead of holding Steam's exit through every app.
+static std::atomic<bool> g_stopRequested{false};
+
+void RequestStop() { g_stopRequested.store(true, std::memory_order_release); }
+
+static bool StopRequested() { return g_stopRequested.load(std::memory_order_acquire); }
+
 // Last seen accountId for switch detection. 0 = none. g_mutex.
 static uint32_t g_lastSeenAccountId = 0;
 // accountId for on-disk path scoping. Set on first account seen.
@@ -720,6 +728,7 @@ void ResetForTesting() {
     g_accountBlobDirty = false;
     g_lastSeenAccountId = 0;
     g_diskAccountId = 0;
+    g_stopRequested.store(false, std::memory_order_release);
 }
 
 // Import native UserGameStats + schema blobs. Caller holds g_mutex.
@@ -1824,6 +1833,7 @@ static void MigrateLegacyBlobs(const std::vector<uint32_t>& appIds) {
         }
     }
     for (uint32_t appId : missing) {
+        if (StopRequested()) return;
         std::string legacy = pullLegacy(appId);   // network, off-lock
         if (legacy.empty()) continue;
         AppStats parsed;
@@ -2001,7 +2011,7 @@ void SeedApps(const std::vector<uint32_t>& appIds) {
     // Wait for g_diskAccountId so disk I/O is account-scoped (bg thread, safe to block).
     if (g_diskAccountId == 0) {
         uint32_t acct = 0;
-        for (int i = 0; i < 60; ++i) {
+        for (int i = 0; i < 60 && !StopRequested(); ++i) {
             {
                 std::lock_guard<std::mutex> lock(g_mutex);
                 if (g_accountIdProvider) acct = g_accountIdProvider();
@@ -2009,6 +2019,7 @@ void SeedApps(const std::vector<uint32_t>& appIds) {
             if (acct != 0) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
         }
+        if (StopRequested()) return;
         if (acct == 0) {
             LOG("[Stats] SeedApps: no accountId after 30 s, aborting");
             g_seedDone.store(true, std::memory_order_release);
@@ -2026,6 +2037,8 @@ void SeedApps(const std::vector<uint32_t>& appIds) {
     // One network read for the whole account, not one per app. GetOrCreate then
     // reads each app's entry from the cached blob (no further network).
     RefreshCloudBlobCache();
+    // Shutting down: the next session seeds again; don't start per-app work.
+    if (StopRequested()) return;
     // Discover existing legacy files once, instead of probing every namespace
     // AppID (including depot/DLC IDs) for a file that usually never existed.
     std::vector<uint32_t> legacyStatsApps, legacyPlaytimeApps;
@@ -2067,6 +2080,7 @@ void SeedApps(const std::vector<uint32_t>& appIds) {
     }
     // SeedApps also materializes imported native stats; flush the account blob
     // once so newly-seeded local stats reach the cloud.
+    if (StopRequested()) return;
     PushAccountBlobIfDirty();
 
     // Signal waiters (HandleGetUserStats blocks until seed completes).

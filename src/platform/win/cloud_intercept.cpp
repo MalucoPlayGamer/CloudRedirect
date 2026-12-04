@@ -7120,6 +7120,9 @@ void Shutdown() {
 
 static void ShutdownImpl() {
     g_shuttingDown.store(true);
+    // Stop stats seeding and provider retry backoffs promptly on Steam exit.
+    StatsStore::RequestStop();
+    CloudProviderStop::Request();
 
     // Drain in-flight hook calls (HookGuard refcount) before restoring any
     // patched slot, including the recv-pkt slot which has its own install path.

@@ -838,6 +838,7 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::UploadOrUpdate(
     int nextDelayMs = 0;
     for (int attempt = 0; attempt < 5; ++attempt) {
         if (attempt > 0) {
+            if (CloudProviderStop::Requested()) break;   // shutting down: no backoff
             LOG("[GDrive] Upload backoff attempt %d, waiting %dms", attempt + 1, nextDelayMs);
             std::this_thread::sleep_for(std::chrono::milliseconds(nextDelayMs));
             token = GetAccessToken();
@@ -907,6 +908,7 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::ResumableUpload(
     HttpResp initResp;
     for (int attempt = 0; attempt < 3; ++attempt) {
         if (attempt > 0) {
+            if (CloudProviderStop::Requested()) break;   // shutting down: no backoff
             std::this_thread::sleep_for(std::chrono::seconds(attempt));
             token = GetAccessToken();
             if (token.empty()) return UploadStatus::Error;
@@ -946,6 +948,7 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::ResumableUpload(
     HttpResp dataResp;
     for (int attempt = 0; attempt < 3; ++attempt) {
         if (attempt > 0) {
+            if (CloudProviderStop::Requested()) break;   // shutting down: no backoff
             std::this_thread::sleep_for(std::chrono::seconds(attempt * 2));
         }
         ThrottleApiCall();

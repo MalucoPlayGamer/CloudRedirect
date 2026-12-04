@@ -124,6 +124,10 @@ void RetryNativeImportsAfterLogin();
 // stats don't leak into the next. No push. Returns true if state was cleared.
 bool ResetForAccountSwitch(uint32_t newAccountId);
 
+// Shutdown: stop an in-progress SeedApps between per-app cloud requests, so
+// joining the seed thread waits for at most one request. Not reversible.
+void RequestStop();
+
 // Test-only: reset all per-account state plus the last-seen account id so tests
 // start clean regardless of order. Never call from production.
 void ResetForTesting();

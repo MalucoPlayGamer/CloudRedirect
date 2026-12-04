@@ -70,7 +70,9 @@ void CloudProviderBase::ThrottleApiCall() {
         last = m_lastApiCallTick.load(std::memory_order_acquire);
         uint64_t now = (uint64_t)duration_cast<milliseconds>(
             steady_clock::now().time_since_epoch()).count();
-        uint64_t rlUntil = m_rateLimitUntilTick.load(std::memory_order_acquire);
+        uint64_t rlUntil = CloudProviderStop::Requested()
+            ? 0
+            : m_rateLimitUntilTick.load(std::memory_order_acquire);
         uint64_t earliest = (now < rlUntil) ? rlUntil : now;
         // 100ms min spacing (~10 req/s) + shared cooldown when any thread hits 403/429.
         desired = (last != 0 && earliest < last + 100) ? last + 100 : earliest;
@@ -78,7 +80,7 @@ void CloudProviderBase::ThrottleApiCall() {
                 std::memory_order_acq_rel, std::memory_order_acquire));
     uint64_t now = (uint64_t)duration_cast<milliseconds>(
         steady_clock::now().time_since_epoch()).count();
-    if (now < desired)
+    if (now < desired && !CloudProviderStop::Requested())
         std::this_thread::sleep_for(milliseconds(desired - now));
 }
 
@@ -254,6 +256,11 @@ HttpResp CloudProviderBase::ApiRequest(const char* method, const std::string& pa
     int nextDelayMs = 0;
     for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
         if (attempt > 0) {
+            if (CloudProviderStop::Requested()) {
+                LOG("%s Shutting down; not retrying %s %s (HTTP %d)",
+                    LogTag(), method, path.c_str(), lastResp.status);
+                return lastResp;
+            }
             LOG("%s Backoff %s %s: attempt %d, waiting %dms",
                 LogTag(), method, path.c_str(), attempt + 1, nextDelayMs);
             std::this_thread::sleep_for(std::chrono::milliseconds(nextDelayMs));
@@ -275,7 +282,10 @@ HttpResp CloudProviderBase::ApiRequest(const char* method, const std::string& pa
         }
         bool rateLimited = IsRateLimited(lastResp.status, lastResp.body);
         bool timedOut = (lastResp.status == 0);
-        if (!rateLimited && !timedOut) return lastResp;
+        if (!rateLimited && !timedOut) {
+            m_rateLimitUntilTick.store(0, std::memory_order_release);
+            return lastResp;
+        }
         int baseMs = 1000 * (1 << attempt); // 1s, 2s, 4s, 8s
         int jitter = std::uniform_int_distribution<int>(0, baseMs / 2)(rng);
         nextDelayMs = baseMs + jitter;
