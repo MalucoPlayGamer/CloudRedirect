@@ -1,9 +1,11 @@
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Threading;
 using CloudRedirect.Resources;
 
 namespace CloudRedirect.Pages;
@@ -23,6 +25,11 @@ public partial class CloudProviderPage : Page
     // Suppresses the slider ValueChanged handler during programmatic load.
     private bool _inFlightLoading;
 
+    // Auto-detection watcher for client_secret*.json in Downloads after step 1.
+    private DispatcherTimer? _downloadsWatchTimer;
+    private DateTime _downloadsWatchStartUtc;
+    private int _downloadsWatchTicks;
+
     public CloudProviderPage()
     {
         InitializeComponent();
@@ -34,6 +41,7 @@ public partial class CloudProviderPage : Page
         // Cancel in-flight OAuth on Unloaded to stop the loopback listener and prevent leaked references.
         Unloaded += (_, _) =>
         {
+            StopDownloadsWatcher();
             if (_isAuthenticating)
                 _authCts?.Cancel();
         };
@@ -892,14 +900,99 @@ public partial class CloudProviderPage : Page
         catch { }
     }
 
-    private void GDriveStep1_Click(object sender, RoutedEventArgs e) =>
-        OpenBrowserUrl("https://console.cloud.google.com/flows/enableapi?apiid=drive.googleapis.com");
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern int SHGetKnownFolderPath(
+        ref Guid rfid, uint dwFlags, IntPtr hToken, out IntPtr ppszPath);
 
-    private void GDriveStep2_Click(object sender, RoutedEventArgs e) =>
-        OpenBrowserUrl("https://console.cloud.google.com/auth/audience");
+    private static string GetDownloadsDirectory()
+    {
+        try
+        {
+            var downloadsGuid = new Guid("374DE290-123F-4565-9164-39C4925E467B");
+            if (SHGetKnownFolderPath(ref downloadsGuid, 0, IntPtr.Zero, out var ptr) == 0 && ptr != IntPtr.Zero)
+            {
+                try
+                {
+                    var path = Marshal.PtrToStringUni(ptr);
+                    if (!string.IsNullOrEmpty(path) && Directory.Exists(path))
+                        return path;
+                }
+                finally
+                {
+                    Marshal.FreeCoTaskMem(ptr);
+                }
+            }
+        }
+        catch { }
 
-    private void GDriveStep3_Click(object sender, RoutedEventArgs e) =>
-        OpenBrowserUrl("https://console.cloud.google.com/auth/clients/create");
+        return Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+    }
+
+    private void StopDownloadsWatcher()
+    {
+        if (_downloadsWatchTimer != null)
+        {
+            _downloadsWatchTimer.Stop();
+            _downloadsWatchTimer = null;
+        }
+    }
+
+    private void StartDownloadsWatcher()
+    {
+        StopDownloadsWatcher();
+        _downloadsWatchStartUtc = DateTime.UtcNow.AddSeconds(-2);
+        _downloadsWatchTicks = 0;
+
+        GDriveOAuthStatusText.Text = "Aguardando você baixar o client_secret_*.json na pasta Downloads...";
+        GDriveOAuthStatusText.Foreground = (System.Windows.Media.Brush)FindResource("TextFillColorSecondaryBrush");
+
+        _downloadsWatchTimer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromSeconds(1)
+        };
+        _downloadsWatchTimer.Tick += (_, _) =>
+        {
+            if (++_downloadsWatchTicks > 300) // 5 minutes timeout
+            {
+                StopDownloadsWatcher();
+                RefreshGDriveCustomOAuthStatus();
+                return;
+            }
+
+            var downloadsDir = GetDownloadsDirectory();
+            if (!Directory.Exists(downloadsDir)) return;
+
+            try
+            {
+                var candidate = new DirectoryInfo(downloadsDir)
+                    .GetFiles("client_secret*.json")
+                    .Where(f => f.LastWriteTimeUtc >= _downloadsWatchStartUtc && f.Length > 0)
+                    .OrderByDescending(f => f.LastWriteTimeUtc)
+                    .FirstOrDefault();
+
+                if (candidate == null) return;
+
+                string jsonText = File.ReadAllText(candidate.FullName);
+                if (!TryExtractGoogleOAuthCredentials(jsonText, out var clientId, out var clientSecret))
+                    return;
+
+                StopDownloadsWatcher();
+                ApplyGDriveCredentials(clientId, clientSecret, candidate.Name, autoDetected: true);
+            }
+            catch
+            {
+                // File may still be written by the browser; retry on next tick.
+            }
+        };
+        _downloadsWatchTimer.Start();
+    }
+
+    private void GDriveQuickSetup_Click(object sender, RoutedEventArgs e)
+    {
+        OpenBrowserUrl("https://console.cloud.google.com/auth/overview/personal?apis=ws&clientType=desktop");
+        StartDownloadsWatcher();
+    }
 
     private void RefreshGDriveCustomOAuthStatus()
     {
@@ -986,10 +1079,40 @@ public partial class CloudProviderPage : Page
         return false;
     }
 
+    private void ApplyGDriveCredentials(string clientId, string clientSecret, string fileName, bool autoDetected)
+    {
+        var cfgPath = Services.SteamDetector.GetConfigFilePath();
+        Services.ConfigHelper.SaveConfig(cfgPath,
+            new[] { "gdrive_client_id", "gdrive_client_secret" },
+            writer =>
+            {
+                writer.WriteString("gdrive_client_id", clientId);
+                writer.WriteString("gdrive_client_secret", clientSecret);
+            });
+
+        // Remove old token file so sign-in mints a fresh token bound to the new Client ID.
+        var tokenPath = TokenPathBox.Text?.Trim();
+        if (!string.IsNullOrEmpty(tokenPath) && File.Exists(tokenPath))
+        {
+            try { File.Delete(tokenPath); } catch { }
+        }
+
+        RefreshGDriveCustomOAuthStatus();
+        UpdateAuthStatus();
+        LogBorder.Visibility = Visibility.Visible;
+        AppendLog(autoDetected
+            ? $"Detectado automaticamente em Downloads ({fileName}) e salvo em config.json."
+            : $"Client ID próprio importado de {fileName} e salvo em config.json.");
+
+        // Automatically start OAuth sign-in with the new credentials.
+        if (!_isAuthenticating)
+            SignIn_Click(this, new RoutedEventArgs());
+    }
+
     private async void GDriveImportJson_Click(object sender, RoutedEventArgs e)
     {
-        var downloadsDir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+        StopDownloadsWatcher();
+        var downloadsDir = GetDownloadsDirectory();
 
         var dialog = new Microsoft.Win32.OpenFileDialog
         {
@@ -1038,30 +1161,7 @@ public partial class CloudProviderPage : Page
 
         try
         {
-            var cfgPath = Services.SteamDetector.GetConfigFilePath();
-            Services.ConfigHelper.SaveConfig(cfgPath,
-                new[] { "gdrive_client_id", "gdrive_client_secret" },
-                writer =>
-                {
-                    writer.WriteString("gdrive_client_id", clientId);
-                    writer.WriteString("gdrive_client_secret", clientSecret);
-                });
-
-            // Remove old token file so sign-in mints a fresh token bound to the new Client ID.
-            var tokenPath = TokenPathBox.Text?.Trim();
-            if (!string.IsNullOrEmpty(tokenPath) && File.Exists(tokenPath))
-            {
-                try { File.Delete(tokenPath); } catch { }
-            }
-
-            RefreshGDriveCustomOAuthStatus();
-            UpdateAuthStatus();
-            LogBorder.Visibility = Visibility.Visible;
-            AppendLog($"Client ID próprio importado de {Path.GetFileName(dialog.FileName)} e salvo em config.json.");
-
-            // Automatically start OAuth sign-in with the new credentials.
-            if (!_isAuthenticating)
-                SignIn_Click(sender, e);
+            ApplyGDriveCredentials(clientId, clientSecret, Path.GetFileName(dialog.FileName), autoDetected: false);
         }
         catch (Exception ex)
         {
@@ -1071,6 +1171,7 @@ public partial class CloudProviderPage : Page
 
     private async void GDriveResetOAuth_Click(object sender, RoutedEventArgs e)
     {
+        StopDownloadsWatcher();
         try
         {
             var cfgPath = Services.SteamDetector.GetConfigFilePath();
