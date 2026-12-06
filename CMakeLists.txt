@@ -93,6 +93,7 @@ set(COMMON_SOURCES
 set(PROVIDER_SOURCES
     src/providers/google_drive.cpp
     src/providers/onedrive.cpp
+    src/providers/pcloud.cpp
     src/providers/local_disk_provider.cpp
     src/providers/s3_provider.cpp
     src/providers/r2_provider.cpp
@@ -371,6 +372,7 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/tests/autocloud_native_tests.cpp)
         src/common/miniz_zip.c
         src/providers/google_drive.cpp
         src/providers/onedrive.cpp
+        src/providers/pcloud.cpp
         src/providers/local_disk_provider.cpp
         src/providers/s3_provider.cpp
         src/providers/r2_provider.cpp
