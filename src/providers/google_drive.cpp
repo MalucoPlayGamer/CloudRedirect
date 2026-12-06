@@ -845,17 +845,20 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::UploadOrUpdate(
             if (token.empty()) return UploadStatus::Error;
             uploadHdrs[0] = "Authorization: Bearer " + token;
         }
-        ThrottleApiCall();
+        if (!ThrottleApiCall()) return UploadStatus::Error;
         r = Request(method, "www.googleapis.com", path, body, uploadHdrs);
         bool rateLimited = IsRateLimited(r.status, r.body);
         bool timedOut = (r.status == 0);
-        if (!rateLimited && !timedOut) break;
+        if (!rateLimited && !timedOut) {
+            NoteRequestSucceeded();
+            break;
+        }
         int baseMs = 1000 * (1 << attempt); // 1s, 2s, 4s, 8s
         int jitter = std::uniform_int_distribution<int>(0, baseMs / 2)(rng);
         nextDelayMs = baseMs + jitter;
         if (rateLimited) {
             g_rateLimitHits.fetch_add(1, std::memory_order_relaxed);
-            RecordRateLimitBackoff((uint64_t)(std::min)(nextDelayMs, 3000));
+            NoteRateLimited(IsPerMinuteQuota(r.body) ? kPerMinuteQuotaPauseMs : 0);
         }
         LOG("[GDrive] Upload %s (attempt %d, HTTP %d)",
             rateLimited ? "rate limited" : "timeout", attempt + 1, r.status);

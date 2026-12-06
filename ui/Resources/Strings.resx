@@ -541,6 +541,9 @@ Force-kill it?</value>
   <data name="CloudProvider_OneDrive" xml:space="preserve">
     <value>OneDrive</value>
   </data>
+  <data name="CloudProvider_PCloud" xml:space="preserve">
+    <value>pCloud</value>
+  </data>
   <data name="CloudProvider_FolderMappedDrive" xml:space="preserve">
     <value>Folder / Mapped Drive</value>
   </data>
@@ -1459,6 +1462,9 @@ Are you sure?</value>
   </data>
   <data name="Provider_OneDrive" xml:space="preserve">
     <value>OneDrive</value>
+  </data>
+  <data name="Provider_PCloud" xml:space="preserve">
+    <value>pCloud</value>
   </data>
   <data name="Provider_FolderNetworkDrive" xml:space="preserve">
     <value>Folder / Network Drive</value>

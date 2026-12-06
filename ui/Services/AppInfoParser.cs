@@ -132,6 +132,7 @@ namespace CloudRedirect.Services
     internal class AppInfoParser
     {
         private const uint MAGIC_V29 = 0x07564429;
+        private const uint MAGIC_SHARDED = 0x0756442A;
 
         // Binary KV type codes
         private const byte KV_SECTION = 0x00;
@@ -146,12 +147,39 @@ namespace CloudRedirect.Services
         private const byte KV_END_ALT = 0x09;
         private const byte KV_INT64 = 0x0A;
 
+        public static bool Exists(string appInfoPath)
+        {
+            if (File.Exists(appInfoPath)) return true;
+            var dir = GetShardedDir(appInfoPath);
+            return dir != null && Directory.Exists(dir);
+        }
+
+        private static string? GetShardedDir(string appInfoPath)
+        {
+            var parent = Path.GetDirectoryName(appInfoPath);
+            return string.IsNullOrEmpty(parent) ? null : Path.Combine(parent, "appinfo");
+        }
+
         /// <summary>
-        /// Parse appinfo.vdf and return AutoCloud config for all apps that have UFS/savefiles defined.
+        /// Parse appinfo.vdf (or sharded appcache/appinfo/appinfo_*.vdf) and return AutoCloud config for all apps that have UFS/savefiles defined.
         /// </summary>
         public static Dictionary<uint, AppCloudConfig> ParseAll(string appInfoPath)
         {
             var results = new Dictionary<uint, AppCloudConfig>();
+
+            if (!File.Exists(appInfoPath))
+            {
+                var shardedDir = GetShardedDir(appInfoPath);
+                if (shardedDir != null && Directory.Exists(shardedDir))
+                {
+                    foreach (var shardPath in Directory.EnumerateFiles(shardedDir, "appinfo_*.vdf"))
+                    {
+                        try { ParseShardedBucketAll(shardPath, results); }
+                        catch { }
+                    }
+                    return results;
+                }
+            }
 
             using var fs = File.OpenRead(appInfoPath);
             using var reader = new BinaryReader(fs, Encoding.UTF8, leaveOpen: true);
@@ -201,10 +229,28 @@ namespace CloudRedirect.Services
         }
 
         /// <summary>
-        /// Parse appinfo.vdf for a single specific app ID.
+        /// Parse appinfo.vdf (or sharded appcache/appinfo/appinfo_*.vdf) for a single specific app ID.
         /// </summary>
         public static AppCloudConfig? ParseSingle(string appInfoPath, uint targetAppId)
         {
+            if (!File.Exists(appInfoPath))
+            {
+                var shardedDir = GetShardedDir(appInfoPath);
+                if (shardedDir != null && Directory.Exists(shardedDir))
+                {
+                    foreach (var shardPath in Directory.EnumerateFiles(shardedDir, "appinfo_*.vdf"))
+                    {
+                        try
+                        {
+                            var found = ParseShardedBucketSingle(shardPath, targetAppId);
+                            if (found != null) return found;
+                        }
+                        catch { }
+                    }
+                    return null;
+                }
+            }
+
             using var fs = File.OpenRead(appInfoPath);
             using var reader = new BinaryReader(fs, Encoding.UTF8, leaveOpen: true);
 
@@ -257,6 +303,95 @@ namespace CloudRedirect.Services
                 table.Add(ReadCString(reader));
             }
             return table;
+        }
+
+        private static void ParseShardedBucketAll(string shardPath, Dictionary<uint, AppCloudConfig> results)
+        {
+            using var fs = File.OpenRead(shardPath);
+            using var reader = new BinaryReader(fs, Encoding.UTF8, leaveOpen: true);
+            if (fs.Length < 44) return;
+            uint magic = reader.ReadUInt32();
+            if (magic != MAGIC_SHARDED) return;
+            reader.ReadUInt32(); // universe
+            reader.ReadUInt32(); // bucketIndex
+            reader.ReadUInt32(); // numBuckets
+            uint appCount = reader.ReadUInt32();
+            uint indexSize = reader.ReadUInt32();
+            uint stringCount = reader.ReadUInt32();
+            uint stringTableSize = reader.ReadUInt32();
+            uint totalDataSize = reader.ReadUInt32();
+            reader.ReadUInt64(); // hash
+            if (appCount == 0 || indexSize != appCount * 80u) return;
+
+            var entries = new (uint AppId, uint Offset, uint Size)[appCount];
+            for (uint i = 0; i < appCount; i++)
+            {
+                long entryStart = 44L + i * 80L;
+                fs.Seek(entryStart, SeekOrigin.Begin);
+                entries[i] = (reader.ReadUInt32(), reader.ReadUInt32(), reader.ReadUInt32());
+            }
+
+            fs.Seek(44L + indexSize, SeekOrigin.Begin);
+            var stringTable = new List<string>((int)stringCount);
+            for (uint i = 0; i < stringCount; i++)
+                stringTable.Add(ReadCString(reader));
+
+            long dataBase = 44L + indexSize + stringTableSize;
+            foreach (var (appId, offset, size) in entries)
+            {
+                if (size < 20 || (ulong)offset + size > totalDataSize) continue;
+                fs.Seek(dataBase + offset + 20L, SeekOrigin.Begin);
+                byte[] kvData = reader.ReadBytes((int)(size - 20u));
+                var config = ParseAppKV(appId, kvData, stringTable);
+                if (config != null && config.SaveFiles.Count > 0)
+                    results[appId] = config;
+            }
+        }
+
+        private static AppCloudConfig? ParseShardedBucketSingle(string shardPath, uint targetAppId)
+        {
+            using var fs = File.OpenRead(shardPath);
+            using var reader = new BinaryReader(fs, Encoding.UTF8, leaveOpen: true);
+            if (fs.Length < 44) return null;
+            uint magic = reader.ReadUInt32();
+            if (magic != MAGIC_SHARDED) return null;
+            reader.ReadUInt32(); // universe
+            reader.ReadUInt32(); // bucketIndex
+            reader.ReadUInt32(); // numBuckets
+            uint appCount = reader.ReadUInt32();
+            uint indexSize = reader.ReadUInt32();
+            uint stringCount = reader.ReadUInt32();
+            uint stringTableSize = reader.ReadUInt32();
+            uint totalDataSize = reader.ReadUInt32();
+            reader.ReadUInt64(); // hash
+            if (appCount == 0 || indexSize != appCount * 80u) return null;
+
+            uint foundOffset = 0, foundSize = 0;
+            bool found = false;
+            for (uint i = 0; i < appCount; i++)
+            {
+                fs.Seek(44L + i * 80L, SeekOrigin.Begin);
+                uint id = reader.ReadUInt32();
+                if (id == targetAppId)
+                {
+                    foundOffset = reader.ReadUInt32();
+                    foundSize = reader.ReadUInt32();
+                    found = true;
+                    break;
+                }
+            }
+            if (!found || foundSize < 20 || (ulong)foundOffset + foundSize > totalDataSize)
+                return null;
+
+            fs.Seek(44L + indexSize, SeekOrigin.Begin);
+            var stringTable = new List<string>((int)stringCount);
+            for (uint i = 0; i < stringCount; i++)
+                stringTable.Add(ReadCString(reader));
+
+            long dataBase = 44L + indexSize + stringTableSize;
+            fs.Seek(dataBase + foundOffset + 20L, SeekOrigin.Begin);
+            byte[] kvData = reader.ReadBytes((int)(foundSize - 20u));
+            return ParseAppKV(targetAppId, kvData, stringTable);
         }
 
         private static string ReadCString(BinaryReader reader)

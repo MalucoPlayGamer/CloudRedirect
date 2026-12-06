@@ -540,6 +540,9 @@
   <data name="CloudProvider_OneDrive" xml:space="preserve">
     <value>OneDrive</value>
   </data>
+  <data name="CloudProvider_PCloud" xml:space="preserve">
+    <value>pCloud</value>
+  </data>
   <data name="CloudProvider_FolderMappedDrive" xml:space="preserve">
     <value>文件夹 / 映射驱动器</value>
   </data>
@@ -1586,6 +1589,9 @@
   </data>
   <data name="Provider_OneDrive" xml:space="preserve">
     <value>OneDrive</value>
+  </data>
+  <data name="Provider_PCloud" xml:space="preserve">
+    <value>pCloud</value>
   </data>
   <data name="Provider_FolderNetworkDrive" xml:space="preserve">
     <value>文件夹 / 映射驱动器</value>

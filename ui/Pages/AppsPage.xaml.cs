@@ -1011,7 +1011,7 @@ public partial class AppsPage : Page
 
         // Parse AutoCloud rules to find game save locations
         var appInfoPath = Path.Combine(steamPath, "appcache", "appinfo.vdf");
-        if (!File.Exists(appInfoPath)) return targets;
+        if (!AppInfoParser.Exists(appInfoPath)) return targets;
 
         if (!uint.TryParse(app.AppId, out uint appIdNum)) return targets;
 

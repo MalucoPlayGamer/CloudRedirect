@@ -26,6 +26,10 @@ struct TransportOptions {
     bool allowInsecureHttp = false;   // permit plaintext http:// (LAN MinIO/Garage)
     bool allowInsecureTls  = false;   // skip TLS cert verification (self-signed)
     std::string caCertPath;           // custom CA bundle for internal CAs
+    // Least time, in ms, to wait for the reply to a request that sends a body
+    // (an upload); 0 keeps the transport's default (10 s on Windows). pCloud
+    // stores an upload before it answers and often takes longer than that.
+    uint32_t uploadReplyTimeoutMs = 0;
 };
 
 class IHttpTransport {
@@ -103,6 +107,7 @@ public:
     bool Init(const std::string& configPath) override;
     void Shutdown() override;
     bool IsAuthenticated() const override;
+    uint64_t PacingDelayMs(int calls) const override;
 
     // Utility
 
@@ -126,6 +131,14 @@ protected:
     virtual const char* ApiHost() const = 0;
     virtual bool IsRateLimited(int status, const std::string& body) const = 0;
 
+    // False for a provider whose OAuth access token never expires and comes
+    // with no refresh token (pCloud). Its token file then needs only an
+    // access_token, which is never refreshed.
+    virtual bool TokensExpire() const { return true; }
+    // The token file's full JSON, after LoadTokens read it, for fields of the
+    // provider's own (pCloud: the API host of the account's region).
+    virtual void OnTokensLoaded(const std::string& /*tokenJson*/) {}
+
     // Shared state
 
     struct Tokens {
@@ -142,7 +155,32 @@ protected:
     int64_t m_lastRefreshFailTime = 0;
     static constexpr int64_t REFRESH_BACKOFF_SECS = 30;
     std::atomic<uint64_t> m_lastApiCallTick{0};
-    std::atomic<uint64_t> m_rateLimitUntilTick{0};
+    std::atomic<uint64_t> m_cooldownUntilTick{0};
+    std::atomic<uint32_t> m_cooldownMs{0};
+    static constexpr uint32_t kMinCooldownMs = 1000;
+    static constexpr uint32_t kMaxCooldownMs = 30000;
+    std::atomic<uint64_t> m_probeClaimedTick{0};
+    static constexpr uint64_t kProbeTimeoutMs = 20000;
+    std::atomic<uint32_t> m_spacingMs{kMinSpacingMs};
+    static constexpr uint32_t kMinSpacingMs = 100;
+    std::atomic<uint32_t> m_minSpacingMs{kMinSpacingMs};
+    void SetMinSpacing(uint32_t ms) {
+        m_minSpacingMs.store(ms, std::memory_order_release);
+        m_spacingMs.store(ms, std::memory_order_release);
+    }
+    virtual bool ThrottleQuery(const std::string& /*method*/, const std::string& /*path*/) {
+        return true;
+    }
+    virtual void OnQuotaRejected() {}
+    virtual void OnRequestAccepted() {}
+    static constexpr uint32_t kMaxSpacingMs = 10000;
+    std::mutex m_acceptedMutex;
+    uint64_t m_acceptedTicks[128] = {};
+    size_t m_acceptedNext = 0;
+    uint32_t AcceptedInLastMinute(uint64_t now);
+    std::atomic<int> m_urgentWaiters{0};
+    std::atomic<int> m_normalWaiters{0};
+    std::atomic<int> m_criticalWaiters{0};
     bool m_initialized = false;
     AuthFailureCallback m_authFailureCb;
 
@@ -151,8 +189,11 @@ protected:
 
     // Shared methods
 
-    void ThrottleApiCall();
-    void RecordRateLimitBackoff(uint64_t waitMs);
+    bool ThrottleApiCall();
+    void NoteRateLimited(uint32_t minPauseMs = 0);
+    static bool IsPerMinuteQuota(const std::string& body);
+    static constexpr uint32_t kPerMinuteQuotaPauseMs = 60000;
+    void NoteRequestSucceeded();
     bool LoadTokens();
     bool SaveTokens();
     bool TokenValid() const;

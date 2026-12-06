@@ -436,6 +436,9 @@ Forçar encerramento?</value>
   <data name="CloudProvider_OneDrive" xml:space="preserve">
     <value>OneDrive</value>
   </data>
+  <data name="CloudProvider_PCloud" xml:space="preserve">
+    <value>pCloud</value>
+  </data>
   <data name="CloudProvider_FolderMappedDrive" xml:space="preserve">
     <value>Pasta / Drive Mapeado</value>
   </data>
@@ -1187,6 +1190,9 @@ Tem certeza?</value>
   </data>
   <data name="Provider_OneDrive" xml:space="preserve">
     <value>OneDrive</value>
+  </data>
+  <data name="Provider_PCloud" xml:space="preserve">
+    <value>pCloud</value>
   </data>
   <data name="Provider_FolderNetworkDrive" xml:space="preserve">
     <value>Pasta / Drive de Rede</value>

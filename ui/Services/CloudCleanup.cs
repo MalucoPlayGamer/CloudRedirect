@@ -190,7 +190,7 @@ namespace CloudRedirect.Services
             _log($"Detected {_namespaceApps.Count} lua app(s) (self-unlocking base games only)");
 
             _log("Parsing appinfo.vdf...");
-            if (!File.Exists(_appInfoPath))
+            if (!AppInfoParser.Exists(_appInfoPath))
             {
                 _log($"ERROR: appinfo.vdf not found: {_appInfoPath}");
                 return results;

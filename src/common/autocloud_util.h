@@ -9,6 +9,8 @@
 #include <cctype>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
+#include <mutex>
 #include <sstream>
 #include <unordered_map>
 #include <utility>
@@ -254,6 +256,119 @@ inline bool AutoCloudRuleMatchesPlatform(uint32_t mask, AutoCloudEffectivePlatfo
 
 inline bool AutoCloudRuleMatchesCurrentPlatform(uint32_t mask) {
     return AutoCloudRuleMatchesPlatform(mask, AutoCloudEffectivePlatform::Current);
+}
+
+// Steam Beta sharded appinfo format (appcache/appinfo/appinfo_XX.vdf, magic 0x0756442A).
+// Header (44 bytes): magic, universe, bucketIndex, numBuckets, appCount, indexSize,
+//                    stringCount, stringTableSize, dataSize, hash[2].
+// Layout: [Header 44B] [Index: appCount * 80B] [StringTable: stringTableSize] [Data: dataSize].
+// Each 80B index entry starts with (uint32 appId, uint32 dataOffset, uint32 dataSize, ...).
+// Each app's data blob starts with a 20-byte SHA-1 followed by binary KV.
+inline bool TryReadShardedAppInfoBucket(const std::filesystem::path& shardPath, uint32_t appId,
+                                        std::vector<uint8_t>& outKv,
+                                        std::vector<std::string>& outStrings) {
+    std::ifstream f(shardPath, std::ios::binary);
+    if (!f) return false;
+
+    uint8_t hdr[44];
+    if (!f.read(reinterpret_cast<char*>(hdr), sizeof(hdr))) return false;
+    auto rd32 = [&](size_t o) -> uint32_t {
+        return (uint32_t)hdr[o] | ((uint32_t)hdr[o + 1] << 8) |
+               ((uint32_t)hdr[o + 2] << 16) | ((uint32_t)hdr[o + 3] << 24);
+    };
+    if (rd32(0x00) != 0x0756442Au) return false;
+    const uint32_t appCount = rd32(0x10);
+    const uint32_t indexSize = rd32(0x14);
+    const uint32_t stringCount = rd32(0x18);
+    const uint32_t stringTableSize = rd32(0x1C);
+    const uint32_t totalDataSize = rd32(0x20);
+
+    if (appCount == 0 || indexSize != appCount * 80u) return false;
+    if (stringCount > kMaxAppInfoStrings || stringTableSize > 64u * 1024u * 1024u) return false;
+    if (totalDataSize > 64u * 1024u * 1024u) return false;
+
+    std::vector<uint8_t> idx(indexSize);
+    if (!f.read(reinterpret_cast<char*>(idx.data()), indexSize)) return false;
+
+    uint32_t entryOffset = 0, entrySize = 0;
+    bool found = false;
+    for (uint32_t i = 0; i < appCount; ++i) {
+        const size_t base = (size_t)i * 80u;
+        uint32_t id = (uint32_t)idx[base] | ((uint32_t)idx[base + 1] << 8) |
+                      ((uint32_t)idx[base + 2] << 16) | ((uint32_t)idx[base + 3] << 24);
+        if (id == appId) {
+            entryOffset = (uint32_t)idx[base + 4] | ((uint32_t)idx[base + 5] << 8) |
+                          ((uint32_t)idx[base + 6] << 16) | ((uint32_t)idx[base + 7] << 24);
+            entrySize = (uint32_t)idx[base + 8] | ((uint32_t)idx[base + 9] << 8) |
+                        ((uint32_t)idx[base + 10] << 16) | ((uint32_t)idx[base + 11] << 24);
+            found = true;
+            break;
+        }
+    }
+    if (!found || entrySize < 20 || (uint64_t)entryOffset + entrySize > totalDataSize)
+        return false;
+
+    std::vector<uint8_t> stBytes(stringTableSize);
+    if (stringTableSize > 0 && !f.read(reinterpret_cast<char*>(stBytes.data()), stringTableSize))
+        return false;
+
+    outStrings.clear();
+    outStrings.reserve(stringCount);
+    size_t stOff = 0;
+    for (uint32_t i = 0; i < stringCount && stOff < stBytes.size(); ++i)
+        outStrings.push_back(ReadCStringFromBytes(stBytes, stOff));
+
+    const uint64_t kvPos = 44ull + indexSize + stringTableSize + entryOffset + 20ull;
+    const uint32_t kvSize = entrySize - 20u;
+    f.seekg(static_cast<std::streamoff>(kvPos), std::ios::beg);
+    if (!f) return false;
+
+    outKv.resize(kvSize);
+    if (kvSize > 0 && !f.read(reinterpret_cast<char*>(outKv.data()), kvSize)) {
+        outKv.clear();
+        return false;
+    }
+    return true;
+}
+
+inline bool LoadShardedAppInfoEntry(const std::filesystem::path& appInfoDir, uint32_t appId,
+                                    std::vector<uint8_t>& outKv,
+                                    std::vector<std::string>& outStrings) {
+    std::error_code ec;
+    if (!std::filesystem::exists(appInfoDir, ec) ||
+        !std::filesystem::is_directory(appInfoDir, ec)) {
+        return false;
+    }
+
+    static std::mutex s_shardMtx;
+    static std::unordered_map<uint32_t, int> s_shardCache;
+
+    auto makeShardPath = [&](int bucket) {
+        char name[32];
+        snprintf(name, sizeof(name), "appinfo_%02x.vdf", bucket);
+        return appInfoDir / name;
+    };
+
+    int cachedBucket = -1;
+    {
+        std::lock_guard<std::mutex> lock(s_shardMtx);
+        auto it = s_shardCache.find(appId);
+        if (it != s_shardCache.end()) cachedBucket = it->second;
+    }
+    if (cachedBucket >= 0 && cachedBucket < 256) {
+        if (TryReadShardedAppInfoBucket(makeShardPath(cachedBucket), appId, outKv, outStrings))
+            return true;
+    }
+
+    for (int bucket = 0; bucket < 256; ++bucket) {
+        if (bucket == cachedBucket) continue;
+        if (TryReadShardedAppInfoBucket(makeShardPath(bucket), appId, outKv, outStrings)) {
+            std::lock_guard<std::mutex> lock(s_shardMtx);
+            s_shardCache[appId] = bucket;
+            return true;
+        }
+    }
+    return false;
 }
 
 // appinfo.vdf KV tree parsing

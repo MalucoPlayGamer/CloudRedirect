@@ -52,36 +52,200 @@ bool CloudProviderBase::ParsePath(const std::string& path,
 
 // ── ThrottleApiCall ────────────────────────────────────────────────────────
 
-void CloudProviderBase::RecordRateLimitBackoff(uint64_t waitMs) {
+static uint64_t SteadyNowMs() {
     using namespace std::chrono;
-    uint64_t now = (uint64_t)duration_cast<milliseconds>(
-        steady_clock::now().time_since_epoch()).count();
-    uint64_t until = now + waitMs;
-    uint64_t cur = m_rateLimitUntilTick.load(std::memory_order_acquire);
-    while (cur < until &&
-           !m_rateLimitUntilTick.compare_exchange_weak(cur, until,
-               std::memory_order_acq_rel, std::memory_order_acquire)) {}
+    return (uint64_t)duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
-void CloudProviderBase::ThrottleApiCall() {
-    using namespace std::chrono;
-    uint64_t desired, last;
+bool CloudProviderBase::IsPerMinuteQuota(const std::string& body) {
+    return body.find("per minute") != std::string::npos;
+}
+
+void CloudProviderBase::NoteRateLimited(uint32_t minPauseMs) {
+    const uint64_t now = SteadyNowMs();
+    uint32_t pause = m_cooldownMs.load(std::memory_order_acquire);
+    if (now >= m_cooldownUntilTick.load(std::memory_order_acquire)) {
+        uint32_t next;
+        do {
+            next = pause ? (std::min)(pause * 2, kMaxCooldownMs) : kMinCooldownMs;
+            next = (std::max)(next, minPauseMs);
+        } while (!m_cooldownMs.compare_exchange_weak(pause, next,
+                     std::memory_order_acq_rel, std::memory_order_acquire));
+        if (next != pause)
+            LOG("%s Rate limited: pausing all requests for %u ms", LogTag(), next);
+        pause = next;
+        uint32_t floorMs = 0;
+        uint32_t accepted = 0;
+        if (minPauseMs >= kPerMinuteQuotaPauseMs) {
+            accepted = AcceptedInLastMinute(now);
+            floorMs = 60000 / (accepted + 1);
+        }
+        uint32_t spacing = m_spacingMs.load(std::memory_order_acquire);
+        uint32_t slower;
+        do {
+            slower = (std::min)((std::max)(spacing * 2, floorMs), kMaxSpacingMs);
+        } while (!m_spacingMs.compare_exchange_weak(spacing, slower,
+                     std::memory_order_acq_rel, std::memory_order_acquire));
+        if (minPauseMs >= kPerMinuteQuotaPauseMs) OnQuotaRejected();
+        if (slower != spacing) {
+            if (minPauseMs >= kPerMinuteQuotaPauseMs)
+                LOG("%s Spacing requests %u ms apart (%u accepted in the last minute)",
+                    LogTag(), slower, accepted);
+            else
+                LOG("%s Spacing requests %u ms apart", LogTag(), slower);
+        }
+    }
+    if (!pause) pause = kMinCooldownMs;
+    const uint64_t until = now + pause;
+    uint64_t current = m_cooldownUntilTick.load(std::memory_order_acquire);
+    while (current < until &&
+           !m_cooldownUntilTick.compare_exchange_weak(current, until,
+               std::memory_order_acq_rel, std::memory_order_acquire)) {}
+    m_probeClaimedTick.store(0, std::memory_order_release);
+}
+
+void CloudProviderBase::NoteRequestSucceeded() {
+    if (SteadyNowMs() >= m_cooldownUntilTick.load(std::memory_order_acquire)) {
+        m_cooldownMs.store(0, std::memory_order_release);
+        m_probeClaimedTick.store(0, std::memory_order_release);
+    }
+    OnRequestAccepted();
+    {
+        std::lock_guard<std::mutex> lock(m_acceptedMutex);
+        m_acceptedTicks[m_acceptedNext] = SteadyNowMs();
+        m_acceptedNext = (m_acceptedNext + 1) % (sizeof(m_acceptedTicks) / sizeof(m_acceptedTicks[0]));
+    }
+    uint32_t spacing = m_spacingMs.load(std::memory_order_acquire);
+    uint32_t faster;
     do {
-        last = m_lastApiCallTick.load(std::memory_order_acquire);
-        uint64_t now = (uint64_t)duration_cast<milliseconds>(
-            steady_clock::now().time_since_epoch()).count();
-        uint64_t rlUntil = CloudProviderStop::Requested()
-            ? 0
-            : m_rateLimitUntilTick.load(std::memory_order_acquire);
-        uint64_t earliest = (now < rlUntil) ? rlUntil : now;
-        // 100ms min spacing (~10 req/s) + shared cooldown when any thread hits 403/429.
-        desired = (last != 0 && earliest < last + 100) ? last + 100 : earliest;
-    } while (!m_lastApiCallTick.compare_exchange_weak(last, desired,
-                std::memory_order_acq_rel, std::memory_order_acquire));
-    uint64_t now = (uint64_t)duration_cast<milliseconds>(
-        steady_clock::now().time_since_epoch()).count();
-    if (now < desired && !CloudProviderStop::Requested())
-        std::this_thread::sleep_for(milliseconds(desired - now));
+        faster = (std::max)(spacing - spacing / 64, m_minSpacingMs.load(std::memory_order_acquire));
+        if (faster == spacing) break;
+    } while (!m_spacingMs.compare_exchange_weak(spacing, faster,
+                 std::memory_order_acq_rel, std::memory_order_acquire));
+}
+
+uint64_t CloudProviderBase::PacingDelayMs(int calls) const {
+    const uint64_t now = SteadyNowMs();
+    const uint64_t until = m_cooldownUntilTick.load(std::memory_order_acquire);
+    uint64_t delay = now < until ? until - now : 0;
+    if (calls > 1) {
+        const uint32_t gap = m_spacingMs.load(std::memory_order_acquire);
+        if (gap > kMinSpacingMs) delay += (uint64_t)gap * (uint64_t)(calls - 1);
+    }
+    return delay;
+}
+
+uint32_t CloudProviderBase::AcceptedInLastMinute(uint64_t now) {
+    std::lock_guard<std::mutex> lock(m_acceptedMutex);
+    uint32_t n = 0;
+    for (uint64_t tick : m_acceptedTicks)
+        if (tick != 0 && tick <= now && now - tick < 60000) ++n;
+    return n;
+}
+
+bool CloudProviderBase::ThrottleApiCall() {
+    using namespace std::chrono;
+    for (;;) {
+        for (;;) {
+            if (CloudProviderStop::Requested()) {
+                if (m_cooldownMs.load(std::memory_order_acquire) != 0 ||
+                    SteadyNowMs() < m_cooldownUntilTick.load(std::memory_order_acquire)) {
+                    static std::atomic<bool> logged{false};
+                    if (!logged.exchange(true))
+                        LOG("%s Shutting down while rate limited; not sending further requests",
+                            LogTag());
+                    return false;
+                }
+                break;
+            }
+            const uint64_t until = m_cooldownUntilTick.load(std::memory_order_acquire);
+            const uint64_t now = SteadyNowMs();
+            if (now < until) {
+                if (CloudProviderBudget::WouldExceed((long long)(until - now))) {
+                    LOG("%s Rate-limit pause (%llu ms left) outlasts the time Steam can wait; "
+                        "not sending", LogTag(), (unsigned long long)(until - now));
+                    return false;
+                }
+                std::this_thread::sleep_for(milliseconds((std::min)(until - now, (uint64_t)250)));
+                continue;
+            }
+            if (m_cooldownMs.load(std::memory_order_acquire) == 0) break;
+            uint64_t claimed = m_probeClaimedTick.load(std::memory_order_acquire);
+            const uint64_t probeNow = SteadyNowMs();
+            if (claimed == 0 || (probeNow > claimed && probeNow - claimed > kProbeTimeoutMs)) {
+                if (m_probeClaimedTick.compare_exchange_strong(claimed, probeNow,
+                        std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    if (SteadyNowMs() < m_cooldownUntilTick.load(std::memory_order_acquire)) {
+                        uint64_t mine = probeNow;
+                        m_probeClaimedTick.compare_exchange_strong(mine, 0,
+                            std::memory_order_acq_rel, std::memory_order_acquire);
+                        continue;
+                    }
+                    break;
+                }
+                continue;
+            }
+            if (CloudProviderBudget::WouldExceed(250)) {
+                LOG("%s Waiting for the rate-limit probe would outlast the time Steam can wait; "
+                    "not sending", LogTag());
+                return false;
+            }
+            std::this_thread::sleep_for(milliseconds(250));
+        }
+        const bool urgent = CloudProviderBudget::Active() || CloudProviderPriority::Active();
+        const bool critical = CloudProviderPriority::IsCritical();
+        const bool low = !urgent && CloudProviderPriority::IsLow();
+        struct CriticalMark {
+            std::atomic<int>* count;
+            ~CriticalMark() { if (count) count->fetch_sub(1, std::memory_order_acq_rel); }
+        } criticalMark{critical ? &m_criticalWaiters : nullptr};
+        if (critical) m_criticalWaiters.fetch_add(1, std::memory_order_acq_rel);
+        struct WaiterMark {
+            std::atomic<int>* count;
+            ~WaiterMark() { if (count) count->fetch_sub(1, std::memory_order_acq_rel); }
+        } mark{urgent ? &m_urgentWaiters : (low ? nullptr : &m_normalWaiters)};
+        if (mark.count) mark.count->fetch_add(1, std::memory_order_acq_rel);
+        for (;;) {
+            const uint32_t spacing = CloudProviderStop::Requested()
+                ? kMinSpacingMs : m_spacingMs.load(std::memory_order_acquire);
+            uint64_t last = m_lastApiCallTick.load(std::memory_order_acquire);
+            const uint64_t now = SteadyNowMs();
+            if (now < m_cooldownUntilTick.load(std::memory_order_acquire) ||
+                (CloudProviderStop::Requested() &&
+                 m_cooldownMs.load(std::memory_order_acquire) != 0)) {
+                break;
+            }
+            const uint64_t next = last ? last + spacing : now;
+            if (!critical && m_criticalWaiters.load(std::memory_order_acquire) > 0 &&
+                !CloudProviderStop::Requested()) {
+                std::this_thread::sleep_for(milliseconds(50));
+                continue;
+            }
+            if (!urgent && m_urgentWaiters.load(std::memory_order_acquire) > 0 &&
+                !CloudProviderStop::Requested()) {
+                std::this_thread::sleep_for(milliseconds(50));
+                continue;
+            }
+            if (low && m_normalWaiters.load(std::memory_order_acquire) > 0 &&
+                !CloudProviderStop::Requested()) {
+                std::this_thread::sleep_for(milliseconds(50));
+                continue;
+            }
+            if (now >= next) {
+                if (m_lastApiCallTick.compare_exchange_strong(last, now,
+                        std::memory_order_acq_rel, std::memory_order_acquire))
+                    return true;
+                continue;
+            }
+            const uint64_t wait = next - now;
+            if (urgent && CloudProviderBudget::WouldExceed((long long)wait)) {
+                LOG("%s Next request slot (%llu ms) is later than Steam can wait; not sending",
+                    LogTag(), (unsigned long long)wait);
+                return false;
+            }
+            std::this_thread::sleep_for(milliseconds((std::min)(wait, (uint64_t)100)));
+        }
+    }
 }
 
 // ── Token lifecycle ────────────────────────────────────────────────────────
@@ -100,10 +264,19 @@ bool CloudProviderBase::LoadTokens() {
     m_tok.access = j["access_token"].str();
     m_tok.refresh = j["refresh_token"].str();
     m_tok.expiresAt = j["expires_at"].integer();
+    if (!TokensExpire()) {
+        if (m_tok.access.empty()) {
+            LOG("%s LoadTokens: token file exists but access_token is empty/missing", LogTag());
+            return false;
+        }
+        OnTokensLoaded(content);
+        return true;
+    }
     if (m_tok.refresh.empty()) {
         LOG("%s LoadTokens: token file exists but refresh_token is empty/missing", LogTag());
         return false;
     }
+    OnTokensLoaded(content);
     return true;
 }
 
@@ -123,6 +296,7 @@ bool CloudProviderBase::SaveTokens() {
 }
 
 bool CloudProviderBase::TokenValid() const {
+    if (!TokensExpire()) return !m_tok.access.empty();
     return !m_tok.access.empty() && (int64_t)time(nullptr) < m_tok.expiresAt - 60;
 }
 
@@ -175,6 +349,11 @@ std::string CloudProviderBase::GetAccessToken() {
     std::unique_lock<std::mutex> lock(m_mtx);
 
     if (TokenValid()) return m_tok.access;
+    if (!TokensExpire()) {
+        LOG("%s GetAccessToken: no access token", LogTag());
+        if (m_authFailureCb) m_authFailureCb(AuthFailureName());
+        return {};
+    }
     if (m_tok.refresh.empty()) {
         LOG("%s GetAccessToken: no refresh token", LogTag());
         if (m_authFailureCb) m_authFailureCb(AuthFailureName());
@@ -233,9 +412,18 @@ HttpResp CloudProviderBase::AuthenticatedGetWithRedirect(const std::string& path
     if (token.empty()) return {};
     if (!m_transport || !m_transport->IsReady()) return {};
 
-    ThrottleApiCall();
+    if (!ThrottleQuery("GET", path)) return {};
+    if (!ThrottleApiCall()) return {};
     std::string authHeader = "Authorization: Bearer " + token;
-    return m_transport->AuthenticatedGetWithRedirect(ApiHost(), path, authHeader);
+    HttpResp r = m_transport->AuthenticatedGetWithRedirect(ApiHost(), path, authHeader);
+    if (IsRateLimited(r.status, r.body))
+        NoteRateLimited(IsPerMinuteQuota(r.body) ? kPerMinuteQuotaPauseMs : 0);
+    else if (r.status != 0) {
+        NoteRequestSucceeded();
+        LOG("%s Sent GET %.100s -> HTTP %d%s", LogTag(), path.c_str(), r.status,
+            CloudProviderPriority::Active() || CloudProviderBudget::Active() ? " (for Steam)" : "");
+    }
+    return r;
 }
 
 // ── API request with retry ─────────────────────────────────────────────────
@@ -261,6 +449,11 @@ HttpResp CloudProviderBase::ApiRequest(const char* method, const std::string& pa
                     LogTag(), method, path.c_str(), lastResp.status);
                 return lastResp;
             }
+            if (CloudProviderBudget::WouldExceed(nextDelayMs)) {
+                LOG("%s Not retrying %s %s (HTTP %d): Steam is waiting on this call",
+                    LogTag(), method, path.c_str(), lastResp.status);
+                return lastResp;
+            }
             LOG("%s Backoff %s %s: attempt %d, waiting %dms",
                 LogTag(), method, path.c_str(), attempt + 1, nextDelayMs);
             std::this_thread::sleep_for(std::chrono::milliseconds(nextDelayMs));
@@ -270,7 +463,8 @@ HttpResp CloudProviderBase::ApiRequest(const char* method, const std::string& pa
             LOG("%s ApiRequest: no access token for %s %s", LogTag(), method, path.c_str());
             return {};
         }
-        ThrottleApiCall();
+        if (!ThrottleQuery(method, path)) return lastResp;
+        if (!ThrottleApiCall()) return lastResp;
         std::vector<std::string> hdrs = {"Authorization: Bearer " + token};
         if (!contentType.empty())
             hdrs.push_back("Content-Type: " + contentType);
@@ -283,7 +477,9 @@ HttpResp CloudProviderBase::ApiRequest(const char* method, const std::string& pa
         bool rateLimited = IsRateLimited(lastResp.status, lastResp.body);
         bool timedOut = (lastResp.status == 0);
         if (!rateLimited && !timedOut) {
-            m_rateLimitUntilTick.store(0, std::memory_order_release);
+            NoteRequestSucceeded();
+            LOG("%s Sent %s %.100s -> HTTP %d%s", LogTag(), method, path.c_str(), lastResp.status,
+                CloudProviderPriority::Active() || CloudProviderBudget::Active() ? " (for Steam)" : "");
             return lastResp;
         }
         int baseMs = 1000 * (1 << attempt); // 1s, 2s, 4s, 8s
@@ -291,8 +487,7 @@ HttpResp CloudProviderBase::ApiRequest(const char* method, const std::string& pa
         nextDelayMs = baseMs + jitter;
         if (rateLimited) {
             g_rateLimitHits.fetch_add(1, std::memory_order_relaxed);
-            // Pause peer threads briefly so concurrent requests don't pile onto a 403/429 burst.
-            RecordRateLimitBackoff((uint64_t)(std::min)(nextDelayMs, 3000));
+            NoteRateLimited(IsPerMinuteQuota(lastResp.body) ? kPerMinuteQuotaPauseMs : 0);
         }
         LOG("%s %s (%s attempt %d, HTTP %d), retrying",
             LogTag(), rateLimited ? "Rate limited" : "Timeout",
@@ -342,5 +537,6 @@ void CloudProviderBase::Shutdown() {
 
 bool CloudProviderBase::IsAuthenticated() const {
     std::lock_guard<std::mutex> lock(m_mtx);
+    if (!TokensExpire()) return m_initialized && !m_tok.access.empty();
     return m_initialized && !m_tok.refresh.empty();
 }

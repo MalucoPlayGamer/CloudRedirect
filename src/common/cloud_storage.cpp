@@ -4,6 +4,7 @@
 #include "local_disk_provider.h"
 #include "google_drive_provider.h"
 #include "onedrive_provider.h"
+#include "pcloud_provider.h"
 #include "s3_provider.h"
 #include "r2_provider.h"
 #include "cloud_metadata_paths.h"
@@ -3176,6 +3177,9 @@ std::unique_ptr<ICloudProvider> CreateCloudProvider(const std::string& name) {
     if (lower == "onedrive") {
         return wireAuthCallback(std::make_unique<OneDriveProvider>());
     }
+    if (lower == "pcloud") {
+        return wireAuthCallback(std::make_unique<PCloudProvider>());
+    }
     LOG("[CloudStorage] CreateCloudProvider: unknown provider '%s'", name.c_str());
     return nullptr;
 }
@@ -3219,6 +3223,7 @@ std::string ResolveProviderTokenPath(const std::string& configDir,
 #ifdef _WIN32
     if (p == "gdrive")   return configDir + "google_tokens.json";
     if (p == "onedrive") return configDir + "onedrive_tokens.json";
+    if (p == "pcloud")   return configDir + "pcloud_tokens.json";
 #endif
     return configDir + "tokens_" + p + ".json";
 }
